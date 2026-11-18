@@ -16,10 +16,18 @@ for d in testa testb; do
 done
 cleanup() {
   bash ./vpn-harness.sh down >/dev/null 2>&1
+  systemctl start secbox-health.timer >/dev/null 2>&1
   for d in testa testb; do secbox remove "$d" --yes >/dev/null 2>&1; done
   echo "(test devices and harness removed)"
 }
 trap cleanup EXIT
+# The 15-minute health check would (correctly) remove the harness's temporary firewall
+# rule mid-test; pause it while testing (the suite runs the check itself).
+systemctl stop secbox-health.timer
 secbox add testa --quiet && secbox add testb --quiet
 bash ./vpn-harness.sh up && sleep 2
-bash ./secbox-e2e.sh
+rc=0
+bash ./secbox-e2e.sh || rc=1
+echo
+bash ./panel-e8-test.sh || rc=1
+exit $rc

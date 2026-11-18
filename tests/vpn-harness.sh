@@ -15,7 +15,7 @@ conf_val() { grep -m1 "^$2 = " "/etc/secbox/clients/$1.conf" | cut -d' ' -f3-; }
 up_dev() { # name idx
   local n=$1 i=$2 ns="sbx-$1" h="v$1h" c="v$1c"
   local hip="198.18.$i.1" cip="198.18.$i.2"
-  local addr4; addr4=$(conf_val "$n" Address | cut -d, -f1 | tr -d ' ')
+  local addr4 addr6; addr4=$(conf_val "$n" Address | cut -d, -f1 | tr -d ' '); addr6=$(conf_val "$n" Address | cut -d, -f2 | tr -d ' ')
   ip netns del "$ns" 2>/dev/null || true; ip link del "$h" 2>/dev/null || true   # leftovers from an earlier run
   ip netns add "$ns"
   ip link add "$h" type veth peer name "$c"
@@ -28,11 +28,13 @@ up_dev() { # name idx
   chmod 600 "/etc/wireguard/sbx-$n.key" "/etc/wireguard/sbx-$n.psk"
   ip netns exec "$ns" wg set wg0 private-key "/etc/wireguard/sbx-$n.key" \
     peer "$SRV_PUB" preshared-key "/etc/wireguard/sbx-$n.psk" endpoint "$EP_IP:$WG_PORT" \
-    allowed-ips 0.0.0.0/0 persistent-keepalive 25
+    allowed-ips 0.0.0.0/0,::/0 persistent-keepalive 25
   ip -n "$ns" addr add "$addr4" dev wg0
+  ip -n "$ns" -6 addr add "$addr6" dev wg0 nodad
   ip -n "$ns" link set mtu 1420 up dev wg0
   ip -n "$ns" route add "$EP_IP/32" via "$hip" dev "$c"   # tunnel packets -> server public IP
   ip -n "$ns" route add default dev wg0                   # everything else -> through the VPN
+  ip -n "$ns" -6 route add default dev wg0                # IPv6 too (like the app's ::/0)
   mkdir -p "/etc/netns/$ns"; echo "nameserver ${WG_NET4_PREFIX}.1" >"/etc/netns/$ns/resolv.conf"
 }
 

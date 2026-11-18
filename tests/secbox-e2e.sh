@@ -22,6 +22,10 @@ pub=$($A curl -s --max-time 8 https://api.ipify.org || true)
 t  "HTTPS browsing works through the VPN (github.com)" https_ok "$A" https://github.com
 t  "VPN handshake uses UDP $WG_PORT"                   sh -c "wg show wg0 listen-port | grep -qx $WG_PORT"
 t  "peers use a pre-shared key (post-quantum layer)"   sh -c "wg show wg0 preshared-keys | grep -vq '(none)'"
+t  "IPv6 inside the tunnel: SecBox reachable at ${WG_NET6_PREFIX}1" $A ping -6 -c2 -W2 "${WG_NET6_PREFIX}1"
+[[ $($A dig +time=3 +tries=1 @"${WG_NET6_PREFIX}1" github.com A 2>/dev/null | grep -o 'status: [A-Z]*') == "status: NOERROR" ]] \
+  && ok "filtered DNS answers over IPv6" || bad "filtered DNS over IPv6"
+t  "IPv6 internet traffic is routed into the tunnel (no leak path)" sh -c "$A ip -6 route get 2001:4860:4860::8888 | grep -q 'dev wg0'"
 
 echo "== 2. Filtered DNS"
 [[ $(rcode "$A" github.com) == NOERROR ]]            && ok "normal sites resolve (github.com)"           || bad "normal sites resolve"
@@ -78,6 +82,7 @@ sleep 5
 new=$(tail -n +"$((before+1))" /var/log/suricata/eve.json 2>/dev/null | jq -c 'select(.event_type=="alert") | [.alert.signature_id, .alert.action]')
 [[ $new == *"[2100498,"* ]] && ok "IPS detected attack-response signature (sid 2100498)" || bad "IPS detected sid 2100498" "$new"
 [[ $new == *'[2014193,"blocked"]'* ]] && ok "IPS logged the trojan request as blocked (sid 2014193)" || bad "IPS block logged" "$new"
+t  "IPS alerts name the affected device (inbound alert -> testa)" sh -c "secbox ips alerts 1 | grep 'id check returned root' | tail -1 | grep -q '^testa |'"
 t  "IPS sees TLS server names from devices"            sh -c "tail -n 3000 /var/log/suricata/eve.json | grep '\"event_type\":\"tls\"' | grep -q '10.66.66.2'"
 
 echo "== 8. Monitoring per device"
@@ -123,8 +128,112 @@ t  "audit rules loaded (secbox watches)"               sh -c "auditctl -l | grep
 t  "AIDE baseline present"                             test -s /var/lib/aide/aide.db
 t  "unattended security upgrades enabled"              sh -c "apt-config dump | grep -q 'Unattended-Upgrade \"1\"'"
 t  "classic sudo with audit log in use"                sh -c "sudo --version | head -1 | grep -q '^Sudo version' && visudo -c >/dev/null"
-t  "health check clean"                                sh -c "secbox health 2>&1 | grep -q 'all checks passed'"
+secbox firewall --quiet   # drop the harness's temporary rule, or self-protection (rightly) reports it
+systemctl start secbox-health.timer   # run-e2e.sh pauses it; the watchdog would (rightly) report that
+hc=$(secbox health 2>&1); [[ $hc == *"all checks passed"* ]] && ok "health check clean" || bad "health check clean" "$(tr '\n' ' ' <<<"$hc" | cut -c1-200)"
 t  "QA self-test all pass"                             sh -c "secbox selftest 2>&1 | grep -q 'ALL CHECKS PASSED'"
+systemctl stop secbox-health.timer; harness_rule
+
+echo "== 13. Self-protection: simulated intruder actions must be detected"
+TC() { secbox tamper-check 2>&1 || true; }
+t  "baseline: no tampering reported"                   sh -c "secbox tamper-check >/dev/null"
+cp -p /etc/fail2ban/jail.local /tmp/sbx-jail.bak; echo "# intruder edit" >>/etc/fail2ban/jail.local
+[[ $(TC) == *"modified: /etc/fail2ban/jail.local"* ]] && ok "edited security config detected" || bad "edited config detected"
+cp -p /tmp/sbx-jail.bak /etc/fail2ban/jail.local; rm -f /tmp/sbx-jail.bak
+cp -p /root/.ssh/authorized_keys /tmp/sbx-ak.bak; echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIntruderKeyForSecBoxTestOnly0000000000000 intruder" >>/root/.ssh/authorized_keys
+[[ $(TC) == *"modified: /root/.ssh/authorized_keys"* ]] && ok "planted SSH key detected" || bad "planted SSH key detected"
+cp -p /tmp/sbx-ak.bak /root/.ssh/authorized_keys; rm -f /tmp/sbx-ak.bak
+echo '* * * * * root /tmp/x' >/etc/cron.d/sbx-intruder
+[[ $(TC) == *"new protected file: /etc/cron.d/sbx-intruder"* ]] && ok "planted cron job detected" || bad "planted cron job detected"
+rm -f /etc/cron.d/sbx-intruder
+printf '[Service]\nExecStart=/bin/true\n' >/etc/systemd/system/sbx-intruder.service
+[[ $(TC) == *"new startup entry: /etc/systemd/system/sbx-intruder.service"* ]] && ok "planted startup service detected" || bad "planted service detected"
+rm -f /etc/systemd/system/sbx-intruder.service
+install -m 4755 /bin/true /usr/local/bin/sbx-intruder-suid
+[[ $(TC) == *"new SUID/SGID program: /usr/local/bin/sbx-intruder-suid"* ]] && ok "planted SUID root program detected" || bad "planted SUID detected"
+rm -f /usr/local/bin/sbx-intruder-suid
+: >/etc/ld.so.preload
+[[ $(TC) == *"CRITICAL: /etc/ld.so.preload"* ]] && ok "LD_PRELOAD rootkit hook detected" || bad "ld.so.preload detected"
+rm -f /etc/ld.so.preload
+t  "all simulated intrusions cleaned up -> tamper check clean again" sh -c "secbox tamper-check >/dev/null"
+
+echo "== 14. Self-protection: automatic repair"
+rogue=$(wg genkey | wg pubkey)
+wg set wg0 peer "$rogue" allowed-ips "${WG_NET4_PREFIX}.250/32"
+out=$(secbox health 2>&1 || true)
+[[ $out == *"unknown VPN peer"* ]] && ok "injected backdoor VPN peer reported" || bad "rogue peer reported" "$out"
+t  "injected backdoor VPN peer removed automatically"  sh -c "! wg show wg0 peers | grep -q '$rogue'"
+nft insert rule inet secbox input tcp dport 4444 accept comment '"intruder"'
+out=$(secbox health 2>&1 || true)
+[[ $out == *"firewall rules were changed outside SecBox - restored"* ]] && ok "firewall hole reported" || bad "firewall hole reported" "$out"
+t  "firewall hole closed automatically"                sh -c "! nft list chain inet secbox input | grep -q 'dport 4444'"
+harness_rule
+systemctl disable --now secbox-daily.timer >/dev/null 2>&1
+out=$(secbox health 2>&1 || true)
+[[ $out == *"secbox-daily had been switched off - re-enabled"* ]] && ok "switched-off monitoring reported" || bad "watchdog reported" "$out"
+t  "switched-off monitoring re-enabled automatically"  systemctl is-active --quiet secbox-daily.timer
+systemctl stop secbox-health.timer; harness_rule   # (the watchdog restarted the paused timer, as designed)
+t  "VPN still works after the repairs"                 https_ok "$A" https://github.com
+
+echo "== 15. Extra hardening"
+t  "server's own DNS goes through SecBox (resolv.conf -> 127.0.0.1)" sh -c "awk '/^nameserver/{print \$2; exit}' /etc/resolv.conf | grep -qx 127.0.0.1"
+tn "server itself cannot resolve blocked domains (doubleclick.net)" getent hosts doubleclick.net
+t  "server itself resolves normal domains"            getent hosts archive.ubuntu.com
+tn "unused kernel module blocked (sctp)"               modprobe sctp
+tn "USB storage module blocked"                        modprobe usb-storage
+cp /bin/true /dev/shm/sbx-x 2>/dev/null; chmod +x /dev/shm/sbx-x 2>/dev/null
+tn "programs cannot run from /dev/shm (noexec)"        /dev/shm/sbx-x; rm -f /dev/shm/sbx-x
+tn "non-root user cannot create cron jobs"             sudo -u "$ADMIN_USER" crontab -l
+tn "non-root user cannot use the compiler"             sudo -u "$ADMIN_USER" gcc --version
+tn "unused default login 'linuxuser' disabled"         sh -c "! id linuxuser >/dev/null 2>&1 || { passwd -S linuxuser | grep -qv ' L ' || getent passwd linuxuser | grep -qv nologin || id -nG linuxuser | grep -qw sudo; }"
+t  "console logins trigger a phone alert (PAM hook)"   grep -q secbox-login-alert /etc/pam.d/login
+t  "system logs are sealed and verify (forward-secure)" sh -c "secbox selftest | grep 'sealed and verified' | grep -q PASS"
+t  "SSH forwarding disabled entirely"                  sh -c "sshd -T | grep -qix 'disableforwarding yes'"
+tn "devices cannot send mail directly (SMTP 25)"       $A timeout 5 bash -c 'echo > /dev/tcp/smtp.gmail.com/25'
+t  "control: mail submission port 587 still works"     $A timeout 6 bash -c 'echo > /dev/tcp/smtp.gmail.com/587'
+if [[ ${MODULE_LOCK:-no} == yes && $(sysctl -n kernel.modules_disabled) == 1 ]]; then
+  tn "kernel module loading locked (rootkit module cannot load)" modprobe dummy
+else
+  echo "  [info] kernel module lock applies after reboot (MODULE_LOCK=${MODULE_LOCK:-no}, now: $(sysctl -n kernel.modules_disabled))"
+fi
+
+echo "== 16. ACSC Essential Eight"
+for m in /tmp /var/tmp /home; do
+  cp /bin/true "$m/sbx-e8-exec" && chmod 755 "$m/sbx-e8-exec"
+  tn "E8 app control: programs cannot run from $m"     "$m/sbx-e8-exec"
+  rm -f "$m/sbx-e8-exec"
+done
+t  "E8 app control: package installs still work (apt lifts noexec only during dpkg)" sh -c "DEBIAN_FRONTEND=noninteractive apt-get -y -q install --reinstall jq >/dev/null 2>&1"
+t  "E8 app control: noexec restored after the install" sh -c "findmnt -no OPTIONS /tmp | grep -q noexec && findmnt -no OPTIONS /var/tmp | grep -q noexec"
+t  "E8 admin privileges: su limited to admins (pam_wheel)" grep -qE '^auth[[:space:]]+required[[:space:]]+pam_wheel.so' /etc/pam.d/su
+ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 "$ADMIN_USER@127.0.0.1" true >/dev/null 2>&1
+t  "E8 admin privileges: admin logins recorded (inactive-account check)" sh -c "[ \$(( \$(date +%s) - \$(cat /var/lib/secbox/lastlogin/$ADMIN_USER) )) -lt 120 ]"
+t  "E8 backups: newest backup really restores (restore test)" secbox backup-test
+t  "E8 report runs"                                    sh -c "secbox e8 >/dev/null; test -s /var/lib/secbox/e8-last.txt"
+if auditctl -l | grep -q exec_blocked; then
+  sudo -u "$ADMIN_USER" /dev/shm/none-such-x >/dev/null 2>&1; cp /bin/true /dev/shm/sbx-blk; chmod +x /dev/shm/sbx-blk; sudo -u "$ADMIN_USER" /dev/shm/sbx-blk >/dev/null 2>&1; rm -f /dev/shm/sbx-blk
+  t  "E8 app control: blocked execution attempt was logged" sh -c "ausearch -k exec_blocked -ts recent 2>/dev/null | grep -q sbx-blk"
+else
+  echo "  [info] execution-blocking audit rules load at next reboot (audit rules are immutable until then)"
+fi
+if command -v oathtool >/dev/null && command -v sshpass >/dev/null; then
+  gf="/home/$ADMIN_USER/.google_authenticator"; had_secret=no; [[ -s $gf ]] && had_secret=yes
+  secbox mfa enable >/dev/null 2>&1
+  t  "E8 MFA: SSH now requires key + code"              sh -c "sshd -T | grep -qix 'authenticationmethods publickey,keyboard-interactive'"
+  sec=$(head -1 "$gf")
+  sleep $(( 31 - $(date +%s) % 30 ))   # fresh 30-second window
+  code=$(oathtool --totp -b "$sec")
+  t  "E8 MFA: login with key + correct authenticator code works" sshpass -P 'Verification code' -p "$code" ssh -o StrictHostKeyChecking=no -o PreferredAuthentications=publickey,keyboard-interactive -i /root/secbox-key/id_ed25519 "$ADMIN_USER@127.0.0.1" true
+  tn "E8 MFA: login with key + WRONG code refused"     sshpass -P 'Verification code' -p 000000 ssh -o StrictHostKeyChecking=no -o PreferredAuthentications=publickey,keyboard-interactive -i /root/secbox-key/id_ed25519 "$ADMIN_USER@127.0.0.1" true
+  tn "E8 MFA: key alone no longer enough"              ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 "$ADMIN_USER@127.0.0.1" true
+  t  "E8 MFA: auto-revert safety timer armed"          systemctl is-active --quiet secbox-mfa-revert.timer
+  secbox mfa disable >/dev/null 2>&1
+  [[ $had_secret == no ]] && rm -f "$gf"
+  t  "E8 MFA: disabling restores key-only login"       ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 "$ADMIN_USER@127.0.0.1" true
+  t  "tamper seal clean after MFA on/off (secbox re-seals its own changes)" sh -c "secbox tamper-check >/dev/null"
+else
+  echo "  [info] MFA login test skipped (needs test tools: apt install oathtool sshpass)"
+fi
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

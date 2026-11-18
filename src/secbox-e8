@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  secbox-e8 — Essential Eight self-assessment for a small business
+#  (ACSC Essential Eight Maturity Model, Maturity Level One)
+#
+#  Business-wide questions + per-device questions + live checks of the SecBox
+#  gateway itself -> a maturity score per strategy (Not yet / Level One), a fix
+#  list ordered by importance, dated progress history, and a printable report.
+#
+#  Used by the control panel (sudo secbox panel -> Essential Eight assessment);
+#  also scriptable:  sudo secbox e8-assess help
+# =============================================================================
+set -euo pipefail
+umask 077
+
+STATE_DIR="${SECBOX_STATE:-/var/lib/secbox}"
+E8_DIR="${SECBOX_E8_DIR:-$STATE_DIR/e8}"
+ENV_FILE="${SECBOX_ETC:-/etc/secbox}/secbox.env"
+SB="${SECBOX_BIN:-/usr/local/sbin/secbox}"
+MODEL="ACSC Essential Eight Maturity Model (November 2023), Maturity Level One"
+
+die() { echo "secbox-e8: error: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "run as root: sudo secbox e8-assess $*"; }
+
+# ----------------------------------------------------------------------------- strategies
+# key | importance (1 = do first) | name | what it means in plain English
+strategies() { cat <<'EOF'
+mfa|1|Multi-factor authentication|Logins need a second proof (an app code, passkey or key) as well as a password, so stolen passwords alone don't work.
+backups|2|Regular backups|Important data can be restored after ransomware, theft, failure or mistakes, from a copy attackers can't delete.
+patch_os|3|Patch operating systems|Windows, macOS, phones, routers and servers get security fixes quickly and are still supported.
+patch_apps|4|Patch applications|Browsers, Office, PDF readers, email apps and online systems get security fixes quickly; unsupported software is removed.
+admin|5|Restrict administrative privileges|Few people have admin rights, and they use a separate admin account only for admin work.
+hardening|6|User application hardening|Browsers block web ads and Java, and users can't weaken browser security settings.
+macros|7|Restrict Microsoft Office macros|Macros (small programs inside Office files, a favourite malware trick) are off unless needed and always blocked in files from the internet.
+appctl|8|Application control|Computers only run approved programs; nothing runs from downloads, user folders or temp folders.
+EOF
+}
+strat_field() { strategies | awk -F'|' -v k="$1" -v f="$2" '$1==k{print $f}'; }
+strat_name() { strat_field "$1" 3; }
+
+# ----------------------------------------------------------------------------- question bank
+# scope | strategy | weight (3 critical, 2 important, 1 needed) | OS (device scope) | id | fix-list title | question | plain-English fix
+questions_all() { cat <<'EOF'
+business|mfa|3|-|b_mfa_email|Turn on MFA for every staff email account|Do ALL staff email accounts (Microsoft 365, Google Workspace, etc.) require MFA - an authenticator app code, passkey or security key - at sign-in?|Microsoft 365: admin centre > Users > Multi-factor authentication (or turn on Security defaults). Google Workspace: Admin console > Security > 2-Step Verification > Enforce. Use an authenticator app or passkey rather than SMS where you can.
+business|mfa|3|-|b_mfa_finance|Turn on MFA for banking, accounting and payroll|Do online banking, accounting and payroll services (e.g. your bank, Xero, MYOB, QuickBooks) require MFA for every user?|In each service's security settings switch on two-step / multi-factor login for every user. Give each person their own login - no shared accounts.
+business|mfa|2|-|b_mfa_cloud|Turn on MFA for cloud services holding business data|Do other online services that hold business or customer data (cloud storage, CRM, website/e-commerce admin, domain registrar) require MFA?|List your online services, then switch on MFA in each one's security settings. If a service holding sensitive data cannot do MFA, plan to replace it.
+business|mfa|2|-|b_mfa_remote|Require MFA for remote access|Does every way of reaching the business remotely (VPN, remote desktop tools, admin portals) require MFA?|Turn on 2FA in remote-access tools (TeamViewer, AnyDesk, etc.). Never expose Windows Remote Desktop (RDP) directly to the internet. This SecBox server: sudo secbox mfa enable.
+business|backups|3|-|b_bak_auto|Set up automatic backups of all important data|Are important data, software settings and configurations (files, email, accounting, website) backed up AUTOMATICALLY, as often as the business can afford to lose (e.g. daily)?|Turn on automatic backups. Microsoft 365 and Google Workspace need a separate backup service (the recycle bin is not a backup). PCs: OneDrive/Time Machine plus an external drive. Accounting and website: use the provider's backup or a scheduled export.
+business|backups|3|-|b_bak_offline|Keep one backup copy where ransomware can't reach it|Is at least one backup copy kept offline, off-site or in an immutable (cannot-be-deleted) cloud backup that staff accounts and ransomware cannot change?|Keep a copy that is disconnected after each backup (external drive, rotated off-site) or use a cloud backup with version locking/immutability. Ransomware deletes every backup it can reach.
+business|backups|3|-|b_bak_test|Test-restore from backup and record the date|Have you RESTORED something from backup in the last 6 months to prove the backups work?|Restore a few files and one mailbox item to a different location and check they open. Write down the date. Repeat at least every 6 months (put it in the calendar).
+business|backups|2|-|b_bak_access|Stop ordinary staff accounts deleting backups|Can only designated people, using a separate account, delete or change backups (ordinary staff accounts cannot)?|Make backup storage manageable only from a dedicated admin account. Ordinary staff accounts may restore their own files but must not be able to delete or change backups.
+business|backups|1|-|b_bak_retain|Keep backups long enough (30+ days)|Are backups kept long enough to recover from a problem discovered weeks later (at least 30 days)?|Set backup retention to at least 30 days (90 is better) in your backup service.
+business|backups|1|-|b_bak_sync|Back up related systems to the same point in time|Do backups of related systems (e.g. files, email and accounting) run at the same time, so everything can be restored to the same day?|Schedule all backups for the same time (e.g. every night at 11 pm).
+business|patch_os|3|-|b_pat_network|Update (or replace) the router, Wi-Fi and firewall|Are the internet router/modem, Wi-Fi access points and any firewall running current firmware and still supported by the maker?|Log in to each device's admin page and install firmware updates (turn on automatic updates if offered). Replace equipment the maker no longer updates. Change any default admin passwords.
+business|patch_apps|2|-|b_pat_assets|Keep a list of all devices and software|Do you keep an up-to-date list of every device and the main software the business uses (reviewed at least every 2 weeks)?|Make a simple spreadsheet: device, owner, operating system, key apps, who looks after it. SecBox's device list is a starting point. Review it every 2 weeks.
+business|patch_apps|3|-|b_pat_online|Patch your website and online systems within 2 weeks|Are online systems the business runs (website, WordPress and plugins, booking or shop systems) patched within 2 weeks - or within 48 hours when a fix is urgent?|Turn on automatic updates for your website platform and plugins, or get your web provider to confirm in writing that they patch within 2 weeks (48 hours for urgent fixes). Remove unused plugins.
+business|patch_apps|1|-|b_pat_check|Check updates on all devices every week|Does someone check at least weekly that updates are installing on every device (or get a report that does)?|Set a weekly 10-minute reminder: check each computer's and phone's update screen, and read SecBox's daily report.
+business|admin|3|-|b_adm_separate|Give admins a separate admin-only account|Do people with admin rights use a SEPARATE admin account only for admin tasks - never for email, web browsing or daily work?|Give each admin two accounts: a normal one for email, web and daily work, and an admin one used only to install software or change settings. Microsoft 365: create separate admin accounts (e.g. admin-sam@...).
+business|admin|2|-|b_adm_list|List and approve everyone with admin access|Do you know exactly who has admin access to computers, Microsoft 365/Google admin, the website and other key systems - and has each been approved?|Write down admin accounts per system. Remove admin rights from anyone who doesn't need them. New admin access only after the business owner approves it.
+business|admin|1|-|b_adm_review|Review admin access yearly and when staff leave|Is admin access reviewed at least once a year and removed straight away when someone leaves or changes role?|Add a yearly calendar reminder to review admin lists, and add 'remove access' to your staff-leaving checklist.
+business|macros|2|-|b_mac_policy|Decide who needs macros (usually nobody) and set it by policy|Is it business policy that Office macros are OFF for everyone who doesn't need them, and that macros in files from the internet or email are never enabled?|Decide who genuinely needs macros (usually nobody in a small business). Microsoft 365: use Intune or Group Policy to block macros from the internet and disable macros for everyone else. Tell staff: never click 'Enable Content'.
+business|hardening|1|-|b_hard_policy|Manage browser security settings centrally|Are browser security settings set centrally (Microsoft 365/Intune, Google admin) or are staff on standard accounts so they can't weaken them?|Use Edge or Chrome management policies to lock security settings, or at least make sure staff use standard (non-admin) accounts.
+business|appctl|1|-|b_ac_approve|Only allow approved software|Is new software only installed when approved (staff can't install programs themselves)?|Agree a short list of approved software. Staff use standard accounts so they cannot install programs without an admin.
+device|patch_os|3|windows,macos,linux,ios,android|d_os_upd|Install operating system updates (within a month, 2 weeks if urgent)|Are operating system updates installed - none waiting longer than a month (2 weeks for urgent fixes) - with automatic updates on?|Windows: Settings > Windows Update. Mac: System Settings > General > Software Update. iPhone/iPad: Settings > General > Software Update. Android: Settings > System > Software update. Install everything, restart, and turn on automatic updates.
+device|patch_os|3|windows,macos,linux,ios,android|d_os_sup|Replace or upgrade an unsupported operating system|Is the operating system version still supported by its maker (e.g. Windows 11, a current macOS, a phone still receiving updates)?|Windows 10 support ended in October 2025: upgrade to Windows 11 or buy Extended Security Updates. Replace computers and phones the maker no longer updates.
+device|patch_apps|3|windows,macos,linux|d_pat_apps|Update the browser, Office, PDF reader and security software|Are the web browser, Office/email app, PDF reader and security software updated within the last 2 weeks, with automatic updates on?|Open each app's About or Update page and update it; turn on automatic updates. Windows: Microsoft Store > Library > Get updates. Mac: App Store > Updates.
+device|patch_apps|2|windows,macos,linux|d_pat_unsup|Remove unsupported software|Has unsupported software been removed (e.g. Office 2016/2019, Internet Explorer, Adobe Flash, old Java, old PDF readers)?|Uninstall anything the maker no longer supports and replace it with a current version.
+device|patch_apps|2|ios,android|d_pat_mobile|Turn on automatic app updates|Are apps set to update automatically, with nothing waiting longer than 2 weeks?|iPhone/iPad: Settings > App Store > App Updates ON. Android: Play Store > profile > Settings > Network preferences > Auto-update apps.
+device|admin|3|windows,macos,linux|d_adm_std|Make the everyday account a standard (non-admin) account|Is the account used every day on this device a STANDARD account (not an administrator)?|Create a separate admin account first. Then Windows: Settings > Accounts > Other users > Change account type > Standard User. Mac: System Settings > Users & Groups.
+device|admin|2|windows,macos,linux|d_adm_web|Never browse or read email as admin|Is this device's admin account never used for email or web browsing (only to install software or change settings)?|Use the admin account only to approve installs and settings changes; do everything else in the standard account.
+device|appctl|3|windows|d_ac_win|Turn on application control (Smart App Control / WDAC / AppLocker)|Is application control on, so only approved or trusted programs can run (at minimum nothing from Downloads, user folders or Temp)?|Windows 11: Windows Security > App & browser control > Smart App Control > On (needs a clean install). Businesses with Microsoft 365 Business Premium: use Intune App Control for Business or AppLocker to allow only approved apps.
+device|appctl|3|macos|d_ac_mac|Restrict apps to the App Store and identified developers|Is Gatekeeper set to 'App Store and identified developers' and the daily user unable to override it (standard account)?|System Settings > Privacy & Security > Security > 'App Store and identified developers'. Use a standard account so warnings can't be bypassed without an admin password.
+device|appctl|2|linux|d_ac_linux|Stop programs running from temp and home folders|Are /tmp, /var/tmp and home folders mounted 'noexec' (or another allow-listing tool in use)?|Add nosuid,nodev,noexec to /tmp, /var/tmp and /dev/shm (and /home if practical) in /etc/fstab and reboot. Keep AppArmor enabled.
+device|appctl|2|ios,android|d_ac_mobile|Only install apps from the official store|Are apps only installed from the official app store (no 'unknown sources', sideloading or unrecognised profiles)?|Android: Settings > Apps > Special app access > Install unknown apps: Not allowed for every app. iPhone/iPad: Settings > General > VPN & Device Management - remove anything you didn't install.
+device|macros|3|windows,macos|d_mac_inet|Block macros in files from the internet|If Microsoft Office is installed: are macros in files from the internet or email blocked? (Answer N/A if no Office.)|Microsoft 365 blocks these by default - keep it that way. Check: Trust Center > Macro Settings is 'Disable all macros except digitally signed macros' (or set by policy). Never click 'Enable Content' on a downloaded file.
+device|macros|2|windows,macos|d_mac_off|Disable macros for users who don't need them|If Office is installed: are macros disabled for this user unless they genuinely need them? (N/A if no Office.)|Word/Excel: File > Options > Trust Center > Trust Center Settings > Macro Settings > 'Disable all macros without notification' (set by policy where possible).
+device|macros|1|windows|d_mac_av|Make sure antivirus scans Office macros|If Office is installed: is Microsoft Defender (or other antivirus) real-time protection on, so macros are scanned? (N/A if no Office.)|Windows Security > Virus & threat protection > Manage settings: Real-time protection ON. Defender scans Office macros automatically.
+device|macros|1|windows,macos|d_mac_lock|Stop users changing macro settings|If Office is installed: are users unable to change macro security settings (locked by policy)? (N/A if no Office.)|Set macro settings through Microsoft 365 / Intune / Group Policy so the Trust Center options are locked (greyed out).
+device|hardening|2|windows,macos,linux,ios,android|d_hard_ads|Connect the device to SecBox so web ads are blocked|Is this device connected to SecBox (or another ad blocker), so web ads - a common way malware spreads - are blocked?|Add the device to SecBox (panel > VPN devices > Add) and keep the VPN always on (Always-on VPN / On-Demand / kill switch).
+device|hardening|2|windows,macos,linux|d_hard_java|Remove Java from browsers and disable Internet Explorer|Is Java not available to web browsers, and Internet Explorer 11 disabled or removed?|Uninstall Java unless a business app needs it (it is never needed in the browser). Windows 10: Turn Windows features on or off > untick Internet Explorer 11.
+device|hardening|1|windows,macos,linux|d_hard_lock|Lock browser security settings|Are users unable to change the browser's security settings (managed by policy, or using a standard account)?|Use Edge/Chrome management (Microsoft 365/Intune or Google admin) to lock security settings.
+device|backups|2|windows,macos,linux,ios,android|d_bak|Back up this device's important files automatically|Are this device's important files backed up automatically (OneDrive/Google Drive sync, Time Machine, iCloud or Google backup)?|Windows: Settings > Accounts > Windows backup. Mac: Time Machine. iPhone: Settings > [your name] > iCloud > iCloud Backup. Android: Settings > Google > Backup.
+EOF
+}
+# Live checks of the SecBox gateway (an internet-facing server the business runs)
+gateway_items() { cat <<'EOF'
+gateway|mfa|3|-|g_mfa|Turn on MFA for the SecBox server's SSH login|SecBox gateway: SSH login requires key + authenticator code|Run: sudo secbox mfa enable  - scan the QR code into an authenticator app, test a new login, then: sudo secbox mfa confirm
+gateway|patch_os|3|-|g_patch_os|Patch the SecBox server within 48 hours|SecBox gateway: no security update waiting more than 48 hours, OS still supported|Run: sudo secbox update. If the OS is near end of life: sudo do-release-upgrade (take a Vultr snapshot first).
+gateway|patch_apps|2|-|g_patch_apps|Keep automatic patching on for the SecBox server|SecBox gateway: automatic security patching on and working|Run: sudo secbox selftest and sudo secbox update.
+gateway|backups|2|-|g_backups|Back up the SecBox server and test the restore|SecBox gateway: daily encrypted backup and restore tested this week|Run: sudo secbox backup-test. Also enable Vultr Automatic Backups and download a copy: sudo secbox backup --export
+gateway|admin|2|-|g_admin|Fix admin-access settings on the SecBox server|SecBox gateway: no root SSH, su limited to admins, no inactive admin accounts|Run: sudo secbox e8 to see which part failed.
+gateway|hardening|1|-|g_hardening|Remove desktop apps from the SecBox server|SecBox gateway: no browser, Office or Java installed|Uninstall them: the gateway should run nothing but SecBox.
+gateway|appctl|1|-|g_appctl|Re-apply app control on the SecBox server|SecBox gateway: nothing can run from /tmp, /var/tmp, /dev/shm or /home|Re-run the SecBox installer, then reboot.
+EOF
+}
+
+OSES="windows macos linux ios android"
+os_label() { case $1 in windows) echo "Windows PC";; macos) echo "Mac";; linux) echo "Linux PC";; ios) echo "iPhone/iPad";; android) echo "Android";; *) echo "$1";; esac; }
+valid_dev() { [[ ${1:-} =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "device name: 1-32 letters, numbers, - or _"; }
+valid_os() { [[ " $OSES " == *" ${1:-} "* ]] || die "device type must be one of: $OSES"; }
+
+questions() { # scope [os]
+  case $1 in
+    business) questions_all | awk -F'|' '$1=="business"' ;;
+    device)   questions_all | awk -F'|' -v os="${2:-}" '$1=="device" && ("," $4 ",") ~ ("," os ",")' ;;
+    gateway)  gateway_items ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------- storage
+ans_file() { # target -> file   (business | device:<name>)
+  case $1 in
+    business) echo "$E8_DIR/business.ans" ;;
+    device:*) valid_dev "${1#device:}"; echo "$E8_DIR/devices/${1#device:}.ans" ;;
+    *) die "target must be 'business' or 'device:<name>'" ;;
+  esac
+}
+get_ans() { local f; f=$(ans_file "$1"); awk -F= -v k="$2" '$1==k{v=$2} END{print v}' "$f" 2>/dev/null || true; }
+set_ans() { # target id value
+  local f tmp; f=$(ans_file "$1")
+  [[ $3 =~ ^(yes|no|unsure|na|clear)$ ]] || die "answer must be yes, no, unsure, na or clear"
+  install -d -m 700 "$(dirname "$f")"; touch "$f"
+  tmp=$(mktemp); grep -v "^$2=" "$f" >"$tmp" || true
+  [[ $3 == clear ]] || echo "$2=$3" >>"$tmp"
+  echo "_updated=$(date '+%F %H:%M')" >>"$tmp"
+  grep -v '^_updated=' "$tmp" | sort >"$f.new"; tail -1 "$tmp" >>"$f.new"; mv "$f.new" "$f"; rm -f "$tmp"
+}
+dev_os() { cat "$E8_DIR/devices/$1.os" 2>/dev/null || true; }
+devices() { local f; for f in "$E8_DIR"/devices/*.os; do [[ -e $f ]] && basename "$f" .os; done; return 0; }
+profile_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); v=$0} END{print v}' "$E8_DIR/profile" 2>/dev/null || true; }
+clean_text() { printf '%s' "$1" | tr -d '\000-\010\013-\037\177' | tr '\t\n' '  ' | cut -c1-300; }
+
+# ----------------------------------------------------------------------------- scoring
+gateway_facts() { # live gateway checks, cached for 2 minutes (a report evaluates several times)
+  local c="$E8_DIR/.gateway-facts"
+  if [[ -s $c && $(( $(date +%s) - $(stat -c %Y "$c") )) -lt 120 ]]; then cat "$c"; return; fi
+  "$SB" e8 --facts 2>/dev/null >"$c.tmp" || true; mv "$c.tmp" "$c"; cat "$c"
+}
+# Emits one line per applicable item:
+#   strategy|weight|id|where|status|title|fix      status: met | gap | unsure | todo
+evaluate() {
+  local scope strat w os id title q fix a d dos
+  local facts; facts=$(gateway_facts)
+  while IFS='|' read -r scope strat w os id title q fix; do
+    a=$(get_ans business "$id")
+    case $a in yes|na) a=met;; no) a=gap;; unsure) a=unsure;; *) a=todo;; esac
+    echo "$strat|$w|$id|Business|$a|$title|$fix"
+  done < <(questions business)
+  for d in $(devices); do
+    dos=$(dev_os "$d")
+    while IFS='|' read -r scope strat w os id title q fix; do
+      a=$(get_ans "device:$d" "$id")
+      case $a in yes|na) a=met;; no) a=gap;; unsure) a=unsure;; *) a=todo;; esac
+      echo "$strat|$w|$id|$d ($(os_label "$dos"))|$a|$title|$fix"
+    done < <(questions device "$dos")
+  done
+  while IFS='|' read -r scope strat w os id title q fix; do
+    a=$(awk -F= -v k="$strat" '$1==k{print $2}' <<<"$facts")
+    case $a in ok) a=met;; gap) a=gap;; *) a=todo;; esac
+    echo "$strat|$w|$id|SecBox gateway|$a|$title|$fix"
+  done < <(questions gateway)
+}
+
+# strategy|importance|name|level|met|total|gaps|todo|note
+score_lines() {
+  local ev; ev=$(evaluate)
+  local ndev; ndev=$(devices | grep -c . || true)
+  local key imp name rest met total gaps todo level note
+  while IFS='|' read -r key imp name rest; do
+    met=$(awk -F'|' -v k="$key" '$1==k && $5=="met"' <<<"$ev" | grep -c . || true)
+    total=$(awk -F'|' -v k="$key" '$1==k' <<<"$ev" | grep -c . || true)
+    gaps=$(awk -F'|' -v k="$key" '$1==k && ($5=="gap" || $5=="unsure")' <<<"$ev" | grep -c . || true)
+    todo=$(awk -F'|' -v k="$key" '$1==k && $5=="todo"' <<<"$ev" | grep -c . || true)
+    level="Not yet"; note=""
+    if (( ndev == 0 )) && [[ $key != mfa && $key != backups ]]; then note="no devices assessed yet"
+    elif (( todo > 0 )); then note="$todo question(s) not answered"
+    elif (( gaps > 0 )); then note="$gaps gap(s) to fix"
+    else level="Maturity Level One"; note="all Level One requirements met"; fi
+    (( ndev == 0 )) && [[ $level == "Maturity Level One" ]] && [[ $key == mfa || $key == backups ]] && note+=" (business-wide; add devices for a full picture)"
+    echo "$key|$imp|$name|$level|$met|$total|$gaps|$todo|$note"
+  done < <(strategies)
+}
+
+# Fix list: gaps (and 'not sure') grouped by item, most important first.
+#   rank|weight|strategy name|title|where (comma list)|fix|status
+fix_lines() {
+  evaluate | awk -F'|' '$5=="gap" || $5=="unsure"' | while IFS='|' read -r strat w id where st title fix; do
+    echo "$((4 - w))|$(strat_field "$strat" 2)|$id|$(strat_name "$strat")|$where|$st|$title|$fix"
+  done | sort -t'|' -k1,1n -k2,2n -k3,3 | awk -F'|' '
+    { key=$3; if (!(key in seen)) { seen[key]=1; order[++n]=key; w[key]=$1; s[key]=$4; t[key]=$7; f[key]=$8; st[key]=$6; where[key]=$5 }
+      else { where[key]=where[key] ", " $5; if ($6=="gap") st[key]="gap" } }
+    END { for (i=1;i<=n;i++) { k=order[i]; print i "|" (4-w[k]) "|" s[k] "|" t[k] "|" where[k] "|" f[k] "|" st[k] } }'
+}
+weight_word() { case $1 in 3) echo "Critical";; 2) echo "Important";; *) echo "Needed";; esac; }
+
+# ----------------------------------------------------------------------------- outputs
+cmd_score() {
+  local key imp name level met total gaps todo note n1=0
+  printf '%-36s %-20s %s\n' "STRATEGY" "MATURITY" "PROGRESS"
+  while IFS='|' read -r key imp name level met total gaps todo note; do
+    [[ $level == "Maturity Level One" ]] && n1=$((n1+1))
+    printf '%-36s %-20s %s\n' "$name" "$level" "$met/$total met - $note"
+  done < <(score_lines)
+  echo
+  echo "$n1 of 8 strategies at Maturity Level One. (Level One is the realistic target for most small businesses.)"
+}
+cmd_fixes() {
+  local rank w sname title where fix st n=0
+  echo "FIX LIST - most important first"
+  echo
+  while IFS='|' read -r rank w sname title where fix st; do
+    n=$((n+1))
+    echo "$rank. [$(weight_word "$w")] $title"
+    echo "   Strategy: $sname"
+    echo "   Where:    $where"
+    [[ $st == unsure ]] && echo "   First:    find out - you answered 'not sure'."
+    echo "   How:      $fix"
+    echo
+  done < <(fix_lines)
+  (( n == 0 )) && echo "Nothing to fix among the questions answered so far."
+  local todo; todo=$(evaluate | awk -F'|' '$5=="todo"' | grep -c . || true)
+  (( todo > 0 )) && echo "Still to answer: $todo question(s) - answer them in the panel for a complete picture."
+  return 0
+}
+
+cmd_save() { # [note]
+  install -d -m 700 "$E8_DIR"
+  local note; note=$(clean_text "${*:-}")
+  local sl levels="" mets="" n1=0 key imp name level met total gaps todo nn
+  sl=$(score_lines)
+  while IFS='|' read -r key imp name level met total gaps todo nn; do
+    [[ $level == "Maturity Level One" ]] && { n1=$((n1+1)); levels+="ML1,"; } || levels+="NY,"
+    mets+="$met/$total,"
+  done <<<"$sl"
+  local fixes; fixes=$(fix_lines | grep -c . || true)
+  [[ -f $E8_DIR/history.tsv ]] || printf 'date\tml1_count\tlevels(%s)\tmet_per_strategy\topen_fixes\tdevices\tnote\n' \
+      "$(strategies | cut -d'|' -f1 | paste -sd,)" >"$E8_DIR/history.tsv"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %H:%M')" "$n1" "${levels%,}" "${mets%,}" "$fixes" "$(devices | grep -c . || true)" "$note" >>"$E8_DIR/history.tsv"
+  logger -t secbox "Essential Eight assessment saved: $n1/8 at Maturity Level One, $fixes open fixes" 2>/dev/null || true
+  echo "Saved: $n1 of 8 strategies at Maturity Level One, $fixes open fix(es)."
+}
+cmd_history() {
+  [[ -s $E8_DIR/history.tsv ]] || { echo "No saved results yet. Save one after answering the questions."; return 0; }
+  local prev="" d n lv mt fx dv note change
+  printf '%-17s %-9s %-7s %-8s %-8s %s\n' "DATE" "LEVEL ONE" "CHANGE" "FIXES" "DEVICES" "NOTE"
+  while IFS=$'\t' read -r d n lv mt fx dv note; do
+    if [[ -z $prev ]]; then change="-"; else change=$(( n - prev )); (( change > 0 )) && change="+$change"; fi
+    printf '%-17s %-9s %-7s %-8s %-8s %s\n' "$d" "$n/8" "$change" "$fx" "$dv" "$note"
+    prev=$n
+  done < <(tail -n +2 "$E8_DIR/history.tsv")
+}
+
+# ----------------------------------------------------------------------------- printable report
+h() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' <<<"$1"; }
+
+report_text() {
+  local biz prep contact
+  biz=$(profile_get name); prep=$(profile_get preparer); contact=$(profile_get contact)
+  echo "ESSENTIAL EIGHT SELF-ASSESSMENT"
+  echo "Business:    ${biz:-(business name not set)}"
+  echo "Prepared by: ${prep:--}   Contact: ${contact:--}"
+  echo "Date:        $(date '+%-d %B %Y')"
+  echo "Standard:    $MODEL"
+  echo "Scope:       business-wide practices, $(devices | grep -c . || true) device(s), and the SecBox security gateway"
+  echo
+  cmd_score
+  echo
+  echo "DEVICES ASSESSED"
+  local d; for d in $(devices); do echo "  - $d ($(os_label "$(dev_os "$d")"))"; done
+  [[ -n $(devices) ]] || echo "  (none yet)"
+  echo
+  cmd_fixes
+  echo
+  echo "PROGRESS HISTORY"
+  cmd_history
+  echo
+  echo "About this report: a self-assessment against the ACSC Essential Eight Maturity Model at Maturity Level One,"
+  echo "based on answers given by the business plus automated checks of its SecBox gateway. It is not an audit or"
+  echo "certification. Guidance: https://www.cyber.gov.au/essential-eight"
+}
+
+report_html() {
+  local biz prep contact today ndev n1=0 sl fl hist
+  biz=$(profile_get name); prep=$(profile_get preparer); contact=$(profile_get contact)
+  today=$(date '+%-d %B %Y'); ndev=$(devices | grep -c . || true)
+  sl=$(score_lines); fl=$(fix_lines)
+  n1=$(awk -F'|' '$4=="Maturity Level One"' <<<"$sl" | grep -c . || true)
+  cat <<EOF
+<!doctype html>
+<html lang="en-AU"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Essential Eight self-assessment — $(h "${biz:-Business}") — $(h "$today")</title>
+<style>
+  @page { size: A4; margin: 16mm 14mm; }
+  :root { --ink:#1b2430; --muted:#5b6675; --line:#d9dee5; --ok:#17663a; --okbg:#e3f4ea; --ny:#8a4b00; --nybg:#fdf0dc; --crit:#9b1c1c; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.45 "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif; color: var(--ink); margin: 0 auto; max-width: 190mm; padding: 10mm 6mm; background:#fff; }
+  h1 { font-size: 20pt; margin: 0 0 2mm; letter-spacing: -0.01em; }
+  h2 { font-size: 13pt; margin: 9mm 0 3mm; padding-bottom: 1.5mm; border-bottom: 2px solid var(--ink); break-after: avoid; }
+  .sub { color: var(--muted); margin: 0 0 6mm; }
+  .meta { display: grid; grid-template-columns: 34mm 1fr; gap: 1mm 4mm; margin: 0 0 6mm; }
+  .meta dt { color: var(--muted); } .meta dd { margin: 0; font-weight: 600; }
+  .headline { display: flex; gap: 6mm; align-items: center; padding: 5mm 6mm; border: 1px solid var(--line); border-radius: 3mm; margin-bottom: 4mm; }
+  .big { font-size: 30pt; font-weight: 700; line-height: 1; }
+  table { width: 100%; border-collapse: collapse; margin: 2mm 0; }
+  th, td { text-align: left; vertical-align: top; padding: 2mm 2.5mm; border-bottom: 1px solid var(--line); }
+  th { font-size: 9pt; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  tr { break-inside: avoid; }
+  .badge { display: inline-block; padding: .6mm 2.4mm; border-radius: 10mm; font-weight: 700; font-size: 9pt; white-space: nowrap; }
+  .ml1 { background: var(--okbg); color: var(--ok); } .ny { background: var(--nybg); color: var(--ny); }
+  .w3 { color: var(--crit); font-weight: 700; } .w2 { color: var(--ny); font-weight: 700; } .w1 { color: var(--muted); font-weight: 700; }
+  .small { font-size: 9pt; color: var(--muted); }
+  ol.fixes { padding-left: 6mm; } ol.fixes li { margin: 0 0 3mm; break-inside: avoid; }
+  .fixhead { font-weight: 700; } .how { margin-top: .8mm; }
+  footer { margin-top: 10mm; padding-top: 3mm; border-top: 1px solid var(--line); font-size: 8.5pt; color: var(--muted); }
+  @media print { body { padding: 0; } a { color: inherit; text-decoration: none; } }
+</style></head><body>
+<h1>Essential Eight self-assessment</h1>
+<p class="sub">$(h "$MODEL")</p>
+<dl class="meta">
+  <dt>Business</dt><dd>$(h "${biz:-(business name not set)}")</dd>
+  <dt>Date</dt><dd>$(h "$today")</dd>
+  <dt>Prepared by</dt><dd>$(h "${prep:--}")</dd>
+  <dt>Contact</dt><dd>$(h "${contact:--}")</dd>
+  <dt>Scope</dt><dd>Business-wide practices, $ndev device(s), and the SecBox security gateway</dd>
+</dl>
+<div class="headline"><div class="big">$n1<span class="small"> / 8</span></div>
+<div><strong>strategies at Maturity Level One</strong><br><span class="small">Maturity Level One is the realistic target for most small businesses. Open items: $(grep -c . <<<"$fl" || true) fix(es), listed below in order of importance.</span></div></div>
+
+<h2>Maturity by strategy</h2>
+<table><thead><tr><th>Strategy</th><th>Maturity</th><th>Requirements met</th><th>Status</th></tr></thead><tbody>
+EOF
+  local key imp name level met total gaps todo note cls
+  while IFS='|' read -r key imp name level met total gaps todo note; do
+    cls=ny; [[ $level == "Maturity Level One" ]] && cls=ml1
+    printf '<tr><td><strong>%s</strong><br><span class="small">%s</span></td><td><span class="badge %s">%s</span></td><td>%s of %s</td><td>%s</td></tr>\n' \
+      "$(h "$name")" "$(h "$(strat_field "$key" 4)")" "$cls" "$(h "$level")" "$met" "$total" "$(h "$note")"
+  done <<<"$sl"
+  echo '</tbody></table>'
+
+  echo '<h2>Fix list — most important first</h2>'
+  if [[ -z $fl ]]; then echo '<p>No gaps among the questions answered.</p>'
+  else
+    echo '<ol class="fixes">'
+    local rank w sname title where fix st
+    while IFS='|' read -r rank w sname title where fix st; do
+      printf '<li><div class="fixhead"><span class="w%s">%s</span> — %s</div><div class="small">%s · Where: %s%s</div><div class="how">%s</div></li>\n' \
+        "$w" "$(weight_word "$w")" "$(h "$title")" "$(h "$sname")" "$(h "$where")" \
+        "$([[ $st == unsure ]] && echo ' · <em>answered “not sure” — confirm first</em>')" "$(h "$fix")"
+    done <<<"$fl"
+    echo '</ol>'
+  fi
+  local todo; todo=$(evaluate | awk -F'|' '$5=="todo"' | grep -c . || true)
+  (( todo > 0 )) && echo "<p class=\"small\">$todo question(s) have not been answered yet; strategies with unanswered questions are shown as “Not yet”.</p>"
+
+  echo '<h2>Devices assessed</h2>'
+  if [[ -z $(devices) ]]; then echo '<p>None yet.</p>'
+  else
+    echo '<table><thead><tr><th>Device</th><th>Type</th><th>Requirements met</th><th>Last updated</th></tr></thead><tbody>'
+    local d dos qn qm upd
+    for d in $(devices); do
+      dos=$(dev_os "$d"); qn=0; qm=0
+      while IFS='|' read -r _ _ _ _ id _; do
+        qn=$((qn+1)); [[ $(get_ans "device:$d" "$id") =~ ^(yes|na)$ ]] && qm=$((qm+1))
+      done < <(questions device "$dos")
+      upd=$(get_ans "device:$d" _updated)
+      printf '<tr><td>%s</td><td>%s</td><td>%s of %s</td><td>%s</td></tr>\n' "$(h "$d")" "$(h "$(os_label "$dos")")" "$qm" "$qn" "$(h "${upd:--}")"
+    done
+    echo '</tbody></table>'
+  fi
+
+  echo '<h2>Progress over time</h2>'
+  if [[ ! -s $E8_DIR/history.tsv ]]; then echo '<p>No saved results yet.</p>'
+  else
+    echo '<table><thead><tr><th>Date</th><th>At Level One</th><th>Change</th><th>Open fixes</th><th>Devices</th><th>Note</th></tr></thead><tbody>'
+    local prev="" dd n lv mt fx dv nt ch
+    while IFS=$'\t' read -r dd n lv mt fx dv nt; do
+      if [[ -z $prev ]]; then ch="—"; else ch=$(( n - prev )); (( ch > 0 )) && ch="+$ch"; fi
+      printf '<tr><td>%s</td><td>%s / 8</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n' "$(h "$dd")" "$n" "$ch" "$fx" "$dv" "$(h "$nt")"
+      prev=$n
+    done < <(tail -n +2 "$E8_DIR/history.tsv")
+    echo '</tbody></table>'
+  fi
+  cat <<EOF
+<footer>
+<p><strong>About this report.</strong> This is a self-assessment against the Australian Cyber Security Centre's Essential Eight Maturity Model at Maturity Level One. It combines answers provided by the business with automated checks of the business's SecBox security gateway on $(h "$today"). It is not an independent audit or certification. A strategy is shown at Maturity Level One only when every applicable Level One requirement assessed here is met; “Not yet” means at least one requirement is unmet or unanswered.</p>
+<p>ACSC guidance: cyber.gov.au/essential-eight · Generated by SecBox $(h "$(grep -m1 '^SECBOX_VERSION=' "$ENV_FILE" 2>/dev/null | cut -d'"' -f2)") on $(h "$(hostname -s)").</p>
+</footer>
+</body></html>
+EOF
+}
+
+cmd_report() { # [--html|--text] [--out FILE] | --export
+  local fmt=text out="" admin
+  while (( $# )); do
+    case $1 in --html) fmt=html;; --text) fmt=text;; --out) out=${2:-}; shift;; --export) fmt=export;; esac; shift
+  done
+  if [[ $fmt == export ]]; then
+    admin=$(grep -m1 '^ADMIN_USER=' "$ENV_FILE" 2>/dev/null | cut -d'"' -f2); admin=${admin:-secadmin}
+    local base; base="/home/$admin/essential-eight-report-$(date +%F)"
+    report_html >"$base.html"; report_text >"$base.txt"
+    chown "$admin:$admin" "$base.html" "$base.txt"; chmod 600 "$base.html" "$base.txt"
+    local ep; ep=$(grep -m1 '^SERVER_ENDPOINT=' "$ENV_FILE" 2>/dev/null | cut -d'"' -f2)
+    echo "Report saved:"
+    echo "  $base.html   (open in any web browser, then Print > Save as PDF)"
+    echo "  $base.txt    (plain text)"
+    echo
+    echo "Download to your computer:"
+    echo "  scp $admin@${ep:-SERVER_IP}:$(basename "$base").html ."
+    return 0
+  fi
+  if [[ -n $out ]]; then
+    if [[ $fmt == html ]]; then report_html >"$out"; else report_text >"$out"; fi
+    echo "written: $out"
+  else
+    if [[ $fmt == html ]]; then report_html; else report_text; fi
+  fi
+}
+
+cmd_help() { cat <<'EOF'
+secbox e8-assess — Essential Eight self-assessment (easiest via: sudo secbox panel)
+
+  score                         Maturity per strategy (Not yet / Maturity Level One)
+  fixes                         Fix list, most important first
+  save "note"                   Save today's result to the progress history
+  history                       Progress over time
+  report [--html|--text] [--out FILE]   Printable report;  report --export  -> admin's home folder
+  profile [name|preparer|contact] [value]   Business details shown on the report
+  device add <name> <windows|macos|linux|ios|android> | remove <name> | list
+  questions business | device <os>        The question bank
+  answer business <id> <yes|no|unsure|na|clear>
+  answer device:<name> <id> <yes|no|unsure|na|clear>
+  answers business | device:<name>
+EOF
+}
+
+main() {
+  need_root "$@"
+  install -d -m 700 "$E8_DIR" "$E8_DIR/devices"
+  local c=${1:-help}; shift || true
+  case $c in
+    score)     cmd_score ;;
+    score-raw) score_lines ;;
+    fixes)     cmd_fixes ;;
+    fixes-raw) fix_lines ;;
+    evaluate)  evaluate ;;
+    save)      cmd_save "$@" ;;
+    history)   cmd_history ;;
+    report)    cmd_report "$@" ;;
+    strategies) strategies ;;
+    questions) questions "${1:-business}" "${2:-}" ;;
+    answer)    [[ $# -eq 3 ]] || die "usage: answer <business|device:NAME> <id> <yes|no|unsure|na|clear>"
+               questions_all | cut -d'|' -f5 | grep -qx "$2" || die "unknown question id: $2"
+               [[ $1 == device:* ]] && { [[ -f $E8_DIR/devices/${1#device:}.os ]] || die "add the device first: device add ${1#device:} <os>"; }
+               set_ans "$1" "$2" "$3" ;;
+    answers)   cat "$(ans_file "${1:-business}")" 2>/dev/null || true ;;
+    device)
+      case ${1:-list} in
+        add)    valid_dev "${2:-}"; valid_os "${3:-}"; echo "$3" >"$E8_DIR/devices/$2.os"; echo "device $2 ($(os_label "$3")) added to the assessment" ;;
+        remove) valid_dev "${2:-}"; rm -f "$E8_DIR/devices/$2.os" "$E8_DIR/devices/$2.ans"; echo "device $2 removed from the assessment" ;;
+        list)   local d; for d in $(devices); do echo "$d $(dev_os "$d")"; done ;;
+        *)      die "usage: device add <name> <os> | remove <name> | list" ;;
+      esac ;;
+    profile)
+      if [[ -z ${1:-} ]]; then printf 'name=%s\npreparer=%s\ncontact=%s\n' "$(profile_get name)" "$(profile_get preparer)" "$(profile_get contact)"
+      else
+        [[ $1 =~ ^(name|preparer|contact)$ ]] || die "profile keys: name, preparer, contact"
+        local tmp; tmp=$(mktemp); grep -v "^$1=" "$E8_DIR/profile" >"$tmp" 2>/dev/null || true
+        echo "$1=$(clean_text "${*:2}")" >>"$tmp"; mv "$tmp" "$E8_DIR/profile"; chmod 600 "$E8_DIR/profile"
+      fi ;;
+    help|-h|--help) cmd_help ;;
+    *) die "unknown command '$c' (see: secbox e8-assess help)" ;;
+  esac
+}
+main "$@"

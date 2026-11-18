@@ -34,6 +34,9 @@ AUTO_QUARANTINE="${AUTO_QUARANTINE:-no}"    # yes = cut a device off automatical
 DOH_BLOCK="${DOH_BLOCK:-yes}"          # stop apps bypassing SecBox with their own encrypted DNS
 DNS_LOGGING="${DNS_LOGGING:-yes}"      # record which services each device contacts (for reports)
 BLOCKLIST_EXTRA="${BLOCKLIST_EXTRA:-}" # extra blocklist URLs (space-separated)
+MODULE_LOCK="${MODULE_LOCK:-auto}"     # yes = lock kernel module loading after boot (blocks rootkit modules)
+SMTP_BLOCK="${SMTP_BLOCK:-auto}"       # yes = VPN devices cannot send mail directly on port 25 (anti-spam)
+LOCK_CLOUD_USERS="${LOCK_CLOUD_USERS:-yes}"  # yes = disable unused default cloud logins (linuxuser/ubuntu)
 # =============================================================================
 
 SECBOX_VERSION="1.0.0"
@@ -72,12 +75,15 @@ if [[ -f /etc/secbox/secbox.env ]]; then
   prev() { { grep -E "^$1=" /etc/secbox/secbox.env || true; } | tail -1 | cut -d= -f2- | tr -d '"'; }
   [[ -z $NTFY_TOPIC ]] && NTFY_TOPIC=$(prev NTFY_TOPIC)
   SSH_PUBLIC=$(prev SSH_PUBLIC)
+  SSH_MFA=$(prev SSH_MFA)
   QUARANTINE=$(prev QUARANTINE)
-  for k in PRIVACY_LEVEL IPS_MODE; do
+  for k in PRIVACY_LEVEL IPS_MODE MODULE_LOCK SMTP_BLOCK; do
     [[ ${!k} == auto && -n $(prev "$k") ]] && printf -v "$k" '%s' "$(prev "$k")"
   done
 fi
 QUARANTINE="${QUARANTINE:-}"
+[[ $MODULE_LOCK == auto ]] && MODULE_LOCK=yes
+[[ $SMTP_BLOCK == auto ]] && SMTP_BLOCK=yes
 MEM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
 BIG=no; (( MEM_MB >= 1800 )) && BIG=yes
 [[ $PRIVACY_LEVEL == auto ]] && { [[ $BIG == yes ]] && PRIVACY_LEVEL=strict || PRIVACY_LEVEL=standard; }
@@ -90,6 +96,7 @@ if [[ $BIG == no ]]; then
 fi
 echo "Privacy level: $PRIVACY_LEVEL   Intrusion prevention: $IPS_MODE   RAM: ${MEM_MB} MB"
 SSH_PUBLIC="${SSH_PUBLIC:-yes}"
+SSH_MFA="${SSH_MFA:-no}"
 
 # ----------------------------------------------------------------------------- 1. packages
 step "Updating system and installing security packages"
@@ -99,7 +106,7 @@ apt-get "${APT_OPTS[@]}" install --no-install-recommends \
   wireguard wireguard-tools qrencode nftables unbound dns-root-data bind9-dnsutils \
   fail2ban python3-systemd aide aide-common auditd apparmor apparmor-utils chrony \
   unattended-upgrades needrestart lynis curl ca-certificates gnupg openssl \
-  libpam-tmpdir apt-show-versions whiptail jq conntrack
+  libpam-tmpdir apt-show-versions whiptail jq conntrack debsums libpam-google-authenticator distro-info
 if [[ $IPS_MODE != off ]]; then
   if apt-get "${APT_OPTS[@]}" install --no-install-recommends suricata; then
     command -v suricata-update >/dev/null || apt-get "${APT_OPTS[@]}" install --no-install-recommends suricata-update \
@@ -210,6 +217,7 @@ load_env() {
   : "${NTFY_TOPIC:=}" "${ADMIN_USER:=secadmin}" "${BLOCKLIST_URLS:=}"
   : "${PRIVACY_LEVEL:=standard}" "${BLOCKLIST_EXTRA:=}" "${IPS_MODE:=off}" "${DOH_BLOCK:=yes}"
   : "${UPLOAD_ALERT_MB:=500}" "${AUTO_QUARANTINE:=no}" "${DNS_LOGGING:=yes}" "${QUARANTINE:=}"
+  : "${MODULE_LOCK:=no}" "${SMTP_BLOCK:=yes}" "${SSH_MFA:=no}" "${REBOOT_TIME:=17:30}"
   SERVICES=("${CORE_SERVICES[@]}")
   [[ $IPS_MODE != off ]] && SERVICES+=(secbox-ips)
   return 0
@@ -412,6 +420,9 @@ cmd_list() {
 # ----------------------------------------------------------------------------- firewall
 dev_ip4() { awk -F'[ =,/]+' '/^Address/{print $2; exit}' "$CLIENT_DIR/$1.conf" 2>/dev/null; }
 dev_ip6() { awk -F'[ =,/]+' '/^Address/{print $4; exit}' "$CLIENT_DIR/$1.conf" 2>/dev/null; }
+vpn_side() { # src dest -> whichever address belongs to a VPN device
+  if [[ $1 == "${WG_NET4_PREFIX}."* || $1 == "${WG_NET6_PREFIX}"* ]]; then echo "$1"; else echo "$2"; fi
+}
 ip_to_dev() { # VPN IP -> device name
   local f; for f in "$CLIENT_DIR"/*.conf; do
     [[ -e $f ]] || continue
@@ -455,6 +466,9 @@ render_firewall() {
     ssh_rules="
     # SSH from the internet is CLOSED (VPN-only mode). Reopen: sudo secbox ssh-vpn-only off"
   fi
+  local smtp_rule="    # outbound mail (SMTP 25) allowed for devices"
+  [[ ${SMTP_BLOCK:-yes} == yes ]] && smtp_rule='    # No direct SMTP (port 25): an infected device cannot send spam from this server'"'"'s IP
+    iifname "wg0" tcp dport 25 drop'
   if [[ $CLIENT_ISOLATION != yes ]]; then
     iso_rule="iifname \"wg0\" oifname \"wg0\" accept comment \"device-to-device allowed\""
   else
@@ -549,6 +563,7 @@ ${doh_rules}
     iifname "wg0" ip daddr @private4 drop
     iifname "wg0" ip6 daddr { fc00::/7, fe80::/10 } drop
 
+${smtp_rule}
     # Devices -> internet
     iifname "wg0" oifname "${WAN_IF}" accept
 
@@ -583,6 +598,7 @@ cmd_firewall() {
   fi
   install -m 600 "$tmp" "$NFT_CONF"; rm -f "$tmp"
   nft -f "$NFT_CONF"
+  fw_seal
   systemctl enable nftables >/dev/null 2>&1 || true
   [[ ${1:-} == --quiet ]] || info "Firewall applied (SSH from internet: $SSH_PUBLIC, device isolation: $CLIENT_ISOLATION)"
 }
@@ -780,6 +796,385 @@ cmd_backup() {
   fi
 }
 
+# ----------------------------------------------------------------------------- self-protection
+# SecBox watches itself: an intruder who gets in typically adds an SSH key, a cron job or
+# startup unit, a SUID shell, an LD_PRELOAD rootkit, a rogue VPN peer, opens the firewall,
+# or silences monitoring. Each of these is detected (and where safe, reverted) every
+# 15 minutes by the health check, with a phone alert.
+SEAL_FILE="$STATE_DIR/seal.manifest"
+FW_SEAL="$STATE_DIR/firewall.sha256"
+JOURNAL_KEY="$ETC_DIR/journal-verify.key"
+MODLOCK_PRELOAD="wireguard veth nf_conntrack_netlink nfnetlink_queue nft_queue nft_ct nft_limit nft_log nft_masq
+  nft_chain_nat nft_reject_inet nft_compat nft_fib_inet nft_set_hash nft_set_rbtree nft_set_bitmap nft_numgen
+  nft_quota nft_connlimit xt_LOG xt_limit xt_conntrack xt_addrtype xt_multiport nf_log_syslog tcp_bbr sch_fq"
+
+seal_paths() { # files whose unexpected change means tampering
+  local p
+  for p in /usr/local/sbin/secbox /usr/local/sbin/secbox-panel /usr/local/sbin/secbox-e8 /usr/local/sbin/secbox-login-alert \
+           /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/sudoers /etc/sudoers.d/* \
+           /etc/pam.d/sshd /etc/pam.d/login /etc/pam.d/sudo /etc/pam.d/su /etc/pam.d/common-* \
+           /etc/passwd /etc/group /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys \
+           /etc/crontab /etc/cron.d/* /etc/cron.allow /etc/at.allow /var/spool/cron/crontabs/* \
+           /etc/unbound/unbound.conf.d/*.conf /etc/unbound/secbox-policy.conf /etc/fail2ban/jail.local \
+           /etc/audit/rules.d/*.rules /etc/audit/auditd.conf /etc/sysctl.d/*.conf /etc/modprobe.d/secbox*.conf \
+           /etc/apparmor.d/wg-quick /etc/resolv.conf /etc/wireguard/server.key \
+           /etc/ld.so.preload /etc/environment /etc/profile.d/*.sh /etc/bash.bashrc /root/.bashrc /root/.profile; do
+    [[ -f $p ]] && echo "$p"
+  done
+  return 0
+}
+
+seal_state() { # F=file hash  U=startup entry  S=SUID/SGID program  Z=UID-0 account
+  local p
+  while read -r p; do echo "F $(sha256sum "$p" | cut -c1-64) $p"; done < <(seal_paths | sort -u)
+  find /etc/systemd/system /etc/init.d -xdev \( -type f -o -type l \) 2>/dev/null | grep -v '/secbox-postboot-check' | sort | sed 's/^/U - /'
+  nice -n 15 find / -xdev \( -path /proc -o -path /sys -o -path /run -o -path /tmp -o -path /var/tmp -o -path /dev \) -prune \
+    -o -type f -perm /6000 -printf 'S %m:%u %p\n' 2>/dev/null | sort
+  awk -F: '$3==0{print "Z - "$1}' /etc/passwd
+  return 0
+}
+
+seal_create() {
+  install -d -m 700 "$STATE_DIR"
+  seal_state >"$SEAL_FILE.tmp" && mv "$SEAL_FILE.tmp" "$SEAL_FILE" && chmod 600 "$SEAL_FILE"
+}
+
+pkg_verified() { # path -> 0 if byte-identical to what its Ubuntu package ships (a normal update)
+  local p=$1 pkg sum want
+  pkg=$(dpkg -S "$p" 2>/dev/null | grep -v '^diversion' | head -1 | cut -d: -f1 | cut -d, -f1)
+  [[ -n $pkg ]] || return 1
+  sum=$(md5sum "$p" 2>/dev/null | cut -d' ' -f1)
+  want=$(cat /var/lib/dpkg/info/"$pkg".md5sums /var/lib/dpkg/info/"$pkg":*.md5sums 2>/dev/null \
+         | awk -v f="${p#/}" '$2==f{print $1; exit}')
+  [[ -z $want ]] && want=$(dpkg-query -W -f='${Conffiles}\n' "$pkg" 2>/dev/null | awk -v f="$p" '$1==f{print $2; exit}')
+  [[ -n $want && $sum == "$want" ]]
+}
+
+tamper_check() { # prints one line per unexpected change; silently accepts verified package updates
+  [[ -s $SEAL_FILE ]] || { echo "tamper seal missing - run: sudo secbox seal"; return 0; }
+  local -A old=() new=()
+  local k v line kind path report="" pending=0
+  while read -r kind v path; do old["$kind $path"]=$v; done <"$SEAL_FILE"
+  while read -r kind v path; do new["$kind $path"]=$v; done < <(seal_state)
+  for k in "${!new[@]}"; do
+    kind=${k%% *}; path=${k#* }
+    if [[ -z ${old[$k]+x} ]]; then
+      case $kind in
+        F) if [[ $path == /etc/ld.so.preload ]]; then report+="CRITICAL: $path created (library-injection rootkit technique)"$'\n'
+           elif pkg_verified "$path"; then pending=1
+           else report+="new protected file: $path"$'\n'; fi ;;
+        U) report+="new startup entry: $path"$'\n' ;;
+        S) if pkg_verified "$path"; then pending=1; else report+="new SUID/SGID program: $path (${new[$k]})"$'\n'; fi ;;
+        Z) report+="CRITICAL: extra root (UID 0) account: $path"$'\n' ;;
+      esac
+    elif [[ ${old[$k]} != "${new[$k]}" ]]; then
+      if pkg_verified "$path"; then pending=1
+      else
+        case $kind in
+          F) report+="modified: $path"$'\n' ;;
+          S) report+="SUID/SGID permissions changed: $path (${old[$k]} -> ${new[$k]})"$'\n' ;;
+        esac
+      fi
+    fi
+  done
+  for k in "${!old[@]}"; do
+    [[ -n ${new[$k]+x} ]] && continue
+    kind=${k%% *}; path=${k#* }
+    case $kind in
+      F) report+="protected file deleted: $path"$'\n' ;;
+      U) report+="startup entry removed: $path"$'\n' ;;
+      S) pending=1 ;;   # SUID programs disappearing (package removal) is not a threat
+      Z) pending=1 ;;
+    esac
+  done
+  if [[ -z $report ]]; then
+    (( pending )) && { seal_create; logger -t secbox "tamper seal refreshed after verified package update" || true; }
+    return 0
+  fi
+  printf 'TAMPER ALERT - %s' "$(sort <<<"${report%$'\n'}" | head -12)"
+  echo
+  echo "(If you made these changes yourself, accept them with: sudo secbox seal)"
+}
+
+fw_fingerprint() {
+  local c
+  for c in input forward output postrouting ips_inline; do nft list chain inet secbox "$c" 2>/dev/null; done | sha256sum | cut -c1-64
+}
+fw_seal() { install -d -m 700 "$STATE_DIR"; fw_fingerprint >"$FW_SEAL"; chmod 600 "$FW_SEAL"; }
+fw_check() { # firewall changed by anything other than 'secbox firewall' -> restore it
+  [[ -s $FW_SEAL ]] || { fw_seal; return 0; }
+  [[ $(fw_fingerprint) == "$(cat "$FW_SEAL")" ]] && return 0
+  cmd_firewall --quiet >/dev/null 2>&1 || true
+  if [[ $(fw_fingerprint) == "$(cat "$FW_SEAL")" ]]; then echo "firewall rules were changed outside SecBox - restored"
+  else echo "FIREWALL CHANGED and could not be restored"; fi
+}
+
+peer_check() { # rogue VPN peers = hidden backdoor access to the network
+  [[ -f $WG_CONF ]] || return 0
+  local blocks markers n conf_keys live_keys rogue
+  blocks=$(grep -c '^\[Peer\]' "$WG_CONF" || true); markers=$(grep -c '^# BEGIN_PEER ' "$WG_CONF" || true)
+  (( blocks > markers )) && echo "VPN config contains $((blocks - markers)) peer(s) not created by secbox ($WG_CONF)"
+  while read -r n; do
+    [[ -n $n && ! -f $CLIENT_DIR/$n.conf ]] && echo "VPN peer '$n' has no device profile (added outside secbox?)"
+  done < <(sed -n 's/^# BEGIN_PEER //p' "$WG_CONF")
+  ip link show wg0 >/dev/null 2>&1 || return 0
+  conf_keys=$(awk '/^\[Peer\]/{p=1} p && $1=="PublicKey"{print $3; p=0}' "$WG_CONF" | sort)
+  live_keys=$(wg show wg0 peers 2>/dev/null | sort)
+  rogue=$(comm -13 <(echo "$conf_keys") <(echo "$live_keys") | grep -v '^$' || true)
+  if [[ -n $rogue ]]; then
+    wg_reload
+    echo "unknown VPN peer(s) injected into the running tunnel - removed: $(echo $rogue | cut -c1-90)"
+  fi
+  return 0
+}
+
+watchdog_timers() { # monitoring that is switched off must not go unnoticed
+  local t
+  for t in secbox-health secbox-daily secbox-weekly secbox-flowguard; do
+    [[ -f /etc/systemd/system/$t.timer ]] || continue
+    systemctl is-enabled --quiet "$t.timer" 2>/dev/null && systemctl is-active --quiet "$t.timer" && continue
+    if systemctl enable --now "$t.timer" >/dev/null 2>&1; then echo "monitoring timer $t had been switched off - re-enabled"
+    else echo "monitoring timer $t is off and could not be re-enabled"; fi
+  done
+  return 0
+}
+
+runtime_check() { # live security settings that must never drift
+  local v
+  v=$(sshd -T 2>/dev/null | awk 'tolower($1)=="permitrootlogin"{print $2}')
+  [[ $v == no ]] || echo "SSH now permits root login ($v)"
+  v=$(sshd -T 2>/dev/null | awk 'tolower($1)=="passwordauthentication"{print $2}')
+  [[ $v == no ]] || echo "SSH now permits password logins"
+  [[ $(sysctl -n kernel.randomize_va_space 2>/dev/null) == 2 ]] || echo "kernel ASLR weakened"
+  [[ -e /etc/ld.so.preload ]] && echo "CRITICAL: /etc/ld.so.preload exists"
+  { aa-enabled -q 2>/dev/null || [[ $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null) == Y ]]; } || echo "AppArmor disabled"
+  return 0
+}
+
+journal_verify() { # Forward-Secure-Sealed journal: proves logs were not edited after the fact
+  [[ -s $JOURNAL_KEY ]] || return 3
+  local f out key bad="" dir
+  key=$(cat "$JOURNAL_KEY"); dir="/var/log/journal/$(cat /etc/machine-id 2>/dev/null)"
+  for f in "$dir"/system*.journal; do
+    [[ -f $f ]] || continue
+    out=$(journalctl --verify --verify-key="$key" --file "$f" 2>&1) && continue
+    # systemd 25x-26x bug: a file rotated within one sealing interval fails only the epoch
+    # *continuity* check although every entry tag verifies. Anything else is real tampering.
+    if has 'Epoch sequence not continuous' <<<"$out" && ! has -iE 'tag failed|hash|invalid object' <<<"$out"; then continue; fi
+    bad+="$(basename "$f"): $(grep -m1 -vE '^(PASS|FAIL)' <<<"$out" | cut -c1-120)"$'\n'
+  done
+  [[ -z $bad ]] && return 0
+  printf '%s' "$bad" | head -3; return 1
+}
+
+cmd_seal() {
+  need_root seal; load_env
+  case ${1:-} in
+    --check|check)
+      local out; out=$(tamper_check; peer_check)
+      if [[ -n $out ]]; then echo "$out"; return 1; fi
+      info "No tampering detected (protected files, startup entries, SUID programs, root accounts, VPN peers)."
+      ;;
+    *)
+      with_lock
+      seal_create; fw_seal
+      logger -t secbox "tamper seal re-created by $(logname 2>/dev/null || echo root)" || true
+      info "Tamper seal created: $(grep -c '^F ' "$SEAL_FILE") files, $(grep -c '^U ' "$SEAL_FILE") startup entries, $(grep -c '^S ' "$SEAL_FILE") SUID/SGID programs."
+      ;;
+  esac
+}
+
+cmd_modlock() { # called at boot by secbox-modlock.service
+  need_root modlock; load_env
+  [[ ${MODULE_LOCK:-no} == yes ]] || { info "kernel module lock is off (enable: sudo secbox set MODULE_LOCK yes, then reboot)"; return 0; }
+  local m
+  for m in $MODLOCK_PRELOAD; do modprobe -q "$m" 2>/dev/null || true; done
+  sysctl -q -w kernel.modules_disabled=1 && logger -t secbox "kernel module loading locked until reboot" || true
+}
+
+# ----------------------------------------------------------------------------- Essential Eight (ACSC)
+# The Australian Cyber Security Centre's Essential Eight, mapped to a Linux VPN gateway.
+# Strategies written for Windows desktops (Office macros, browser hardening) apply to the
+# DEVICES SecBox protects; those are covered in the panel's device security review.
+LASTLOGIN_DIR="$STATE_DIR/lastlogin"
+PATCH_STATE="$STATE_DIR/security-pending.since"
+E8_INACTIVE_DAYS=45          # ML2: disable privileged accounts unused for 45 days
+E8_PATCH_HOURS=48            # strictest ML1 window (exploit exists): 48 hours
+
+pending_security_updates() { # -> one package name per line
+  apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | awk '/^Inst / && /-security/ {print $2}' | sort -u
+}
+patch_age_hours() { # hours the oldest still-pending security update has been waiting (0 = none pending)
+  local pend; pend=$(pending_security_updates)
+  if [[ -z $pend ]]; then rm -f "$PATCH_STATE"; echo 0; return; fi
+  [[ -s $PATCH_STATE ]] || date +%s >"$PATCH_STATE"
+  echo $(( ( $(date +%s) - $(cat "$PATCH_STATE") ) / 3600 ))
+}
+os_eol_days() { # days until this Ubuntu release stops getting security fixes ("" if unknown)
+  . /etc/os-release 2>/dev/null
+  ubuntu-distro-info --series="${VERSION_CODENAME:-}" --days=eol 2>/dev/null || true
+}
+noexec_mounts_ok() { local m; for m in /tmp /var/tmp /dev/shm /home; do findmnt -no OPTIONS "$m" 2>/dev/null | has noexec || return 1; done; }
+admin_users() { getent group sudo | cut -d: -f4 | tr ',' '\n' | grep -v '^$' || true; }
+inactive_admins() { # privileged accounts not used for E8_INACTIVE_DAYS
+  local u last now; now=$(date +%s)
+  for u in $(admin_users); do
+    passwd -S "$u" 2>/dev/null | awk '{print $2}' | has -x L && [[ $(getent passwd "$u" | cut -d: -f7) == */nologin ]] && continue
+    last=$(cat "$LASTLOGIN_DIR/$u" 2>/dev/null || stat -c %Z "/home/$u" 2>/dev/null || echo "$now")
+    (( (now - last) / 86400 >= E8_INACTIVE_DAYS )) && echo "$u ($(( (now - last) / 86400 )) days)"
+  done
+  return 0
+}
+mfa_on() { sshd -T 2>/dev/null | has -ix 'authenticationmethods publickey,keyboard-interactive'; }
+desktop_apps() { dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1=="ii"{print $2}' \
+  | grep -E '^(firefox|chromium|google-chrome|libreoffice|openjdk-[0-9]+-jre|default-jre|thunderbird|adobe)' || true; }
+backup_verify() { # decrypt the newest backup and confirm it really restores the current config
+  local f tmpd
+  f=$(ls -1t "$BACKUP_DIR"/*.gpg 2>/dev/null | head -1); [[ -n $f ]] || { echo "no backup"; return 1; }
+  tmpd=$(mktemp -d)
+  if ! gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$ETC_DIR/backup.key" -d "$f" 2>/dev/null | tar -C "$tmpd" -xzf - 2>/dev/null; then
+    rm -rf "$tmpd"; echo "newest backup does not decrypt/extract: $(basename "$f")"; return 1
+  fi
+  local p bad=""
+  for p in etc/wireguard/wg0.conf etc/wireguard/server.key etc/secbox/secbox.env etc/nftables.conf; do
+    [[ -f $tmpd/$p ]] || { bad+=" missing:$p"; continue; }
+    [[ $p == etc/wireguard/server.key ]] && { cmp -s "$tmpd/$p" "/$p" || bad+=" differs:$p"; }
+  done
+  rm -rf "$tmpd"
+  [[ -z $bad ]] && { date +%s >"$STATE_DIR/backup-verified"; return 0; }
+  echo "restore test problem:$bad"; return 1
+}
+
+e8_report() { # prints the report; sets E8_GAPS
+  E8_GAPS=0
+  local r eol age ia
+  row() { printf '  %-6s %-34s %s\n' "$1" "$2" "$3"; [[ $1 == GAP ]] && E8_GAPS=$((E8_GAPS+1)); return 0; }
+  echo "ACSC Essential Eight — $(host)  ($(date -u '+%F %H:%M UTC'))"
+  echo "Maturity Level One controls, applied to this Linux VPN gateway."
+  echo
+  echo "1. Application control"
+  noexec_mounts_ok && row OK "no programs run from temp/user dirs" "/tmp /var/tmp /dev/shm /home mounted noexec" \
+                   || row GAP "user-writable dirs allow execution" "fix: re-run the installer, then reboot"
+  { aa-enabled -q 2>/dev/null || [[ $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null) == Y ]]; } \
+    && row OK "AppArmor enforcing" "$(aa-status 2>/dev/null | awk '/profiles are in enforce mode/{print $1" profiles enforced"}')" \
+    || row GAP "AppArmor not enforcing" ""
+  auditctl -l 2>/dev/null | has exec_blocked && row OK "blocked executions are logged" "auditd key exec_blocked" \
+    || row GAP "blocked executions not logged yet" "audit rules load at next reboot"
+  echo "2. Patch applications   6. Patch operating systems"
+  apt-config dump 2>/dev/null | has 'Unattended-Upgrade "1"' && row OK "automatic security patching" "daily; reboot ${REBOOT_TIME:-17:30} UTC if needed" \
+    || row GAP "automatic patching off" ""
+  age=$(patch_age_hours)
+  if (( age == 0 )); then row OK "no security updates pending" ""
+  elif (( age < E8_PATCH_HOURS )); then row OK "security updates pending ${age}h" "within the ${E8_PATCH_HOURS}h window"
+  else row GAP "security updates pending ${age}h" "run: sudo secbox update"; fi
+  eol=$(os_eol_days)
+  if [[ -z $eol ]]; then row INFO "OS support end unknown" ""
+  elif (( eol < 0 )); then row GAP "OS release UNSUPPORTED" "$(( -eol )) days past end of life — upgrade now"
+  elif (( eol < 90 )); then row GAP "OS support ends in $eol days" "plan: sudo do-release-upgrade"
+  else row OK "OS release supported" "$eol days of security fixes left"; fi
+  . /etc/os-release 2>/dev/null; [[ ${VERSION:-} == *LTS* ]] || row INFO "interim (non-LTS) release" "only 9 months support; an LTS release is preferable for a gateway"
+  [[ $IPS_MODE != off ]] && row OK "threat signatures updated weekly" "Suricata / Emerging Threats"
+  echo "3. Microsoft Office macros"
+  row N/A "no Office on the gateway" "devices: panel > Device security review"
+  echo "4. User application hardening"
+  [[ -z $(desktop_apps) ]] && row OK "no browser/Office/Java on gateway" "" || row GAP "desktop apps installed" "$(desktop_apps | tr '\n' ' ')"
+  [[ $(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo 0) -gt 0 ]] && row OK "ads/malvertising blocked for devices" "$(cat "$STATE_DIR/blocklist-count") domains"
+  echo "5. Restrict administrative privileges"
+  row OK "admins: $(admin_users | tr '\n' ' ')" "root SSH login disabled; sudo needs a password"
+  grep -qE '^auth[[:space:]]+required[[:space:]]+pam_wheel.so' /etc/pam.d/su && row OK "su restricted to admins" "" || row GAP "any user may try su" ""
+  ia=$(inactive_admins)
+  [[ -z $ia ]] && row OK "no inactive admin accounts" "(${E8_INACTIVE_DAYS}-day rule)" || row GAP "inactive admin: $ia" "disable: sudo usermod -L -e 1 <user>"
+  [[ -f /var/log/sudo.log ]] && auditctl -s 2>/dev/null | has -x 'enabled 2' && row OK "privileged actions logged, tamper-proof" "sudo log + immutable audit + sealed journal" \
+    || row GAP "privileged-action logging incomplete" ""
+  echo "7. Multi-factor authentication"
+  mfa_on && row OK "SSH needs key + authenticator code" "" || row GAP "SSH is single-factor (key only)" "enable: sudo secbox mfa enable"
+  row INFO "VPN devices: key per device" "WireGuard has no MFA; protect devices with screen lock + 2FA (device review)"
+  echo "8. Regular backups"
+  [[ -n $(find "$BACKUP_DIR" -name '*.gpg' -mtime -2 2>/dev/null | head -1) ]] && row OK "daily encrypted backup" "AES-256, 14 kept, root-only" || row GAP "no recent backup" ""
+  [[ -n $(find "$STATE_DIR/backup-verified" -mtime -8 2>/dev/null) ]] && row OK "restore tested this week" "newest backup decrypted and checked" \
+    || row GAP "restore not tested this week" "run: sudo secbox backup-test"
+  row INFO "offsite copy" "enable Vultr Automatic Backups + keep: sudo secbox backup --export"
+  echo
+  if (( E8_GAPS == 0 )); then echo "RESULT: all applicable Maturity Level One controls in place"
+  else echo "RESULT: $E8_GAPS gap(s) — see GAP lines"; fi
+}
+e8_facts() { # machine-readable gateway results for the business assessment (secbox-e8)
+  local age eol v
+  age=$(patch_age_hours); eol=$(os_eol_days)
+  v=gap; (( age < E8_PATCH_HOURS )) && [[ -n $eol ]] && (( eol >= 0 )) && v=ok; echo "patch_os=$v"
+  v=gap; apt-config dump 2>/dev/null | has 'Unattended-Upgrade "1"' && (( age < E8_PATCH_HOURS )) && v=ok; echo "patch_apps=$v"
+  v=gap; mfa_on && v=ok; echo "mfa=$v"
+  v=gap; [[ -n $(find "$BACKUP_DIR" -name '*.gpg' -mtime -2 2>/dev/null | head -1) && -n $(find "$STATE_DIR/backup-verified" -mtime -8 2>/dev/null) ]] && v=ok; echo "backups=$v"
+  v=gap; noexec_mounts_ok && v=ok; echo "appctl=$v"
+  v=gap; grep -qE '^auth[[:space:]]+required[[:space:]]+pam_wheel.so' /etc/pam.d/su && [[ -z $(inactive_admins) ]] \
+         && sshd -T 2>/dev/null | has -ix 'permitrootlogin no' && v=ok; echo "admin=$v"
+  v=gap; [[ -z $(desktop_apps) ]] && v=ok; echo "hardening=$v"
+}
+cmd_e8() {
+  need_root e8; load_env
+  [[ ${1:-} == --facts ]] && { e8_facts; return 0; }
+  local out; out=$(e8_report); echo "$out" >"$STATE_DIR/e8-last.txt"
+  [[ ${1:-} == --quiet ]] || echo "$out"
+  [[ ${1:-} == --notify ]] && notify "SecBox $(host): Essential Eight" default "flag-au" "$(grep -E 'GAP|RESULT' <<<"$out")"
+  grep -q 'all applicable' <<<"$out"
+}
+cmd_backup_test() {
+  need_root backup-test; load_env
+  local out
+  if out=$(backup_verify); then info "Restore test passed: newest backup decrypts and contains the current VPN keys and settings."
+  else warn "$out"; notify "SecBox $(host): backup restore test FAILED" high "warning" "$out"; return 1; fi
+}
+
+# MFA for SSH: key AND a 6-digit authenticator code (TOTP). Safety net like ssh-vpn-only.
+MFA_SSHD="/etc/ssh/sshd_config.d/00-secbox.conf"
+mfa_apply() { # on|off
+  if [[ $1 == on ]]; then
+    sed -i 's/^AuthenticationMethods .*/AuthenticationMethods publickey,keyboard-interactive/; s/^KbdInteractiveAuthentication .*/KbdInteractiveAuthentication yes/' "$MFA_SSHD"
+    if ! grep -q 'pam_google_authenticator' /etc/pam.d/sshd; then
+      sed -i 's/^@include common-auth/# secbox-mfa: password auth replaced by TOTP\n# @include common-auth\nauth required pam_google_authenticator.so/' /etc/pam.d/sshd
+    fi
+  else
+    sed -i 's/^AuthenticationMethods .*/AuthenticationMethods publickey/; s/^KbdInteractiveAuthentication .*/KbdInteractiveAuthentication no/' "$MFA_SSHD"
+    sed -i '/^# secbox-mfa: password auth replaced by TOTP$/d; /^auth required pam_google_authenticator.so$/d; s/^# @include common-auth$/@include common-auth/' /etc/pam.d/sshd
+  fi
+  sshd -t || return 1
+  systemctl restart ssh
+  set_env SSH_MFA "$([[ $1 == on ]] && echo yes || echo no)"
+  seal_create
+}
+cmd_mfa() {
+  need_root mfa; load_env
+  local u=$ADMIN_USER gf="/home/$ADMIN_USER/.google_authenticator"
+  case ${1:-status} in
+    enable)
+      command -v google-authenticator >/dev/null || die "install first: apt install libpam-google-authenticator"
+      if [[ ! -s $gf || ${2:-} == --new ]]; then
+        local noconf=(); [[ -t 0 ]] || noconf=(-C)   # interactive: confirm a code from the app first
+        sudo -u "$u" google-authenticator -t -d -f -r 3 -R 30 -w 3 -Q UTF8 -l "$u@$(host)" -i SecBox -s "$gf" "${noconf[@]}" \
+          || die "could not create the authenticator secret"
+        chmod 400 "$gf"
+      else
+        info "Using the existing authenticator secret in $gf (new one: sudo secbox mfa enable --new)"
+      fi
+      mfa_apply on || { mfa_apply off; die "SSH config test failed; MFA not enabled"; }
+      systemctl stop secbox-mfa-revert.timer >/dev/null 2>&1 || true
+      systemd-run --quiet --unit=secbox-mfa-revert --on-active=10min "$SELF" mfa disable
+      cat <<EOF
+==> SSH now requires your key AND a 6-digit code from your authenticator app.
+    Scan the QR code above (or type the secret) into Google Authenticator, Microsoft
+    Authenticator, 1Password, Bitwarden, etc. KEEP the emergency scratch codes.
+    SAFETY NET: MFA switches itself off in 10 minutes unless you confirm.
+    1. Open a NEW terminal:  ssh $u@$SERVER_ENDPOINT   (you will be asked for the code)
+    2. If that works, run:   sudo secbox mfa confirm
+EOF
+      ;;
+    confirm) systemctl stop secbox-mfa-revert.timer >/dev/null 2>&1 || true; info "MFA confirmed and permanent." ;;
+    disable) systemctl stop secbox-mfa-revert.timer >/dev/null 2>&1 || true; mfa_apply off; info "SSH MFA disabled (key only)." ;;
+    status)  mfa_on && echo "SSH MFA: ON (key + authenticator code)" || echo "SSH MFA: off (key only) — enable: sudo secbox mfa enable" ;;
+    *) die "usage: secbox mfa enable|confirm|disable|status" ;;
+  esac
+}
+
 # ----------------------------------------------------------------------------- monitoring
 collect_issues() {
   local s pct
@@ -801,6 +1196,11 @@ collect_issues() {
   if [[ -z $(dig +short +time=3 +tries=1 @127.0.0.1 archive.ubuntu.com A 2>/dev/null) ]]; then
     echo "DNS resolver not answering"
   fi
+  watchdog_timers
+  fw_check
+  peer_check
+  runtime_check
+  tamper_check
   pct=$(df --output=pcent / | tail -1 | tr -dc '0-9')
   (( pct >= 85 )) && echo "disk ${pct}% full"
   local mem; mem=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
@@ -843,6 +1243,20 @@ cmd_daily() {
     3) report+="Integrity: baseline still being built"$'\n' ;;
     *) report+="Integrity: AIDE check error"$'\n'; prio=high ;;
   esac
+
+  # 1b. logs not tampered with (forward-secure sealing) + monitoring still switched on
+  local jout jrc=0; jout=$(journal_verify) || jrc=$?
+  case $jrc in
+    0) report+="Logs: sealed journal verified (not edited)"$'\n' ;;
+    3) ;;
+    *) report+="Logs: SEALED JOURNAL VERIFICATION FAILED - logs may have been edited: $jout"$'\n'; prio=high ;;
+  esac
+  local pa; pa=$(patch_age_hours)
+  (( pa >= E8_PATCH_HOURS )) && { report+="Patching: security updates pending ${pa}h (Essential Eight: ${E8_PATCH_HOURS}h) - run: sudo secbox update"$'\n'; prio=high; }
+  local eol; eol=$(os_eol_days); [[ -n $eol ]] && (( eol < 90 )) && { report+="OS SUPPORT: ends in $eol days - plan: sudo do-release-upgrade"$'\n'; prio=high; }
+  local ia; ia=$(inactive_admins); [[ -n $ia ]] && report+="Inactive admin account (45+ days): $ia"$'\n'
+  local wd; wd=$(watchdog_timers)
+  [[ -n $wd ]] && { report+="Watchdog: $wd"$'\n'; prio=high; }
 
   # 2. encrypted backup
   if cmd_backup --quiet; then report+="Backup: OK ($(ls -1 "$BACKUP_DIR"/*.gpg 2>/dev/null | wc -l) kept)"$'\n'
@@ -894,6 +1308,15 @@ cmd_weekly() {
   cmd_blocklist_update --quiet || true
   [[ $IPS_MODE != off ]] && { ips_rules_update >/dev/null 2>&1 || notify "SecBox $(host): IPS rule update failed" default "warning" "Run: sudo secbox ips update"; }
   cmd_audit --notify >/dev/null 2>&1 || true
+  cmd_backup_test >/dev/null 2>&1 || true
+  cmd_e8 --notify >/dev/null 2>&1 || true
+  if command -v debsums >/dev/null; then   # binaries that differ from what Ubuntu shipped
+    local bad; bad=$(nice -n 15 debsums -c 2>/dev/null | head -20 || true)
+    echo "$bad" >"$STATE_DIR/debsums-last.txt"
+    [[ -n $bad ]] && notify "SecBox $(host): system programs modified" high "rotating_light" \
+      "These installed program files no longer match Ubuntu's originals:"$'\n'"$bad"
+  fi
+  return 0
 }
 
 cmd_status() {
@@ -970,7 +1393,18 @@ DATA FLOW & LEAK PREVENTION
   release <device>        Restore a quarantined device
   privacy [standard|strict|max]   Tracker/telemetry blocking level
   ips [status|alerts|update|ips|ids|off]   Intrusion prevention (Suricata)
-  set <KEY> <value>       UPLOAD_ALERT_MB, AUTO_QUARANTINE, DOH_BLOCK, DNS_LOGGING
+  set <KEY> <value>       UPLOAD_ALERT_MB, AUTO_QUARANTINE, DOH_BLOCK, DNS_LOGGING, SMTP_BLOCK, MODULE_LOCK
+
+SELF-PROTECTION
+  tamper-check            Check for tampering (keys, cron, startup, SUID, root accounts, VPN peers)
+  seal                    Accept the current state as trusted (after YOUR OWN changes)
+  set MODULE_LOCK yes     Lock kernel module loading after boot (rootkit protection)
+
+ESSENTIAL EIGHT (ACSC)
+  e8                      Essential Eight compliance report for this gateway
+  e8-assess ...           Business Essential Eight assessment (easiest: sudo secbox panel)
+  mfa enable|status       SSH multi-factor: key + authenticator code (auto-reverts unless confirmed)
+  backup-test             Prove the newest backup restores (also runs weekly)
 
 QA, UPDATES & RECOVERY
   panel                   Open the menu-driven control panel
@@ -1198,12 +1632,12 @@ ips_alert_scan() { # notify about new serious IPS events since last scan
   last=$(cat "$STATE_DIR/ips-last-scan" 2>/dev/null || date -u -d '-1 hour' '+%Y-%m-%dT%H:%M:%S')
   now=$(date -u '+%Y-%m-%dT%H:%M:%S')
   new=$( { tail -n 200000 "$EVE" || true; } | jq -Rr --arg s "$last" 'fromjson? | select(.event_type=="alert" and .timestamp >= $s and .alert.severity <= 2)
-        | "\(.alert.action) \(.src_ip) \(.alert.signature)"' 2>/dev/null | sort | uniq -c | sort -rn | head -8 || true)
+        | "\(.alert.action) \(.src_ip) \(.dest_ip) \(.alert.signature)"' 2>/dev/null | sort | uniq -c | sort -rn | head -8 || true)
   echo "$now" >"$STATE_DIR/ips-last-scan"
   [[ -n $new ]] || return 0
-  local msg="" c act ip sig
-  while read -r c act ip sig; do
-    msg+="$c× ${act^^} on $(ip_to_dev "$ip"): $sig"$'\n'
+  local msg="" c act src dst sig
+  while read -r c act src dst sig; do
+    msg+="$c× ${act^^} on $(ip_to_dev "$(vpn_side "$src" "$dst")"): $sig"$'\n'
   done <<<"$new"
   notify "SecBox $(host): intrusion prevention events" high "shield,no_entry" "$msg"
 }
@@ -1226,7 +1660,7 @@ cmd_ips() {
         echo "Rules loaded: $(grep -c '^alert\|^drop' /var/lib/suricata/rules/suricata.rules) (blocking: $(grep -c '^drop' /var/lib/suricata/rules/suricata.rules))"
       echo "Last 24h events: $(ips_alerts 24 | wc -l)" ;;
     alerts) local h=${2:-24}; ips_alerts "$h" | tail -50 | while read -r l; do
-              ip=$(awk '{print $4}' <<<"$l"); echo "$(ip_to_dev "$ip") | $l"; done ;;
+              ip=$(vpn_side "$(awk '{print $4}' <<<"$l")" "$(awk '{print $6}' <<<"$l" | sed 's/:[0-9]*$//')"); echo "$(ip_to_dev "$ip") | $l"; done ;;
     update) info "Updating threat signatures (Emerging Threats Open)..."; ips_rules_update && info "Rules updated and reloaded." ;;
     ips|ids|off)
       if [[ $1 != off ]]; then
@@ -1271,13 +1705,15 @@ cmd_set() {
   local k=${1:-} v=${2:-}
   case $k in
     UPLOAD_ALERT_MB) [[ $v =~ ^[0-9]+$ && $v -ge 10 ]] || die "UPLOAD_ALERT_MB must be a number >= 10" ;;
-    AUTO_QUARANTINE|DOH_BLOCK|DNS_LOGGING) [[ $v == yes || $v == no ]] || die "$k must be yes or no" ;;
-    *) die "settable: UPLOAD_ALERT_MB <n> | AUTO_QUARANTINE yes|no | DOH_BLOCK yes|no | DNS_LOGGING yes|no" ;;
+    AUTO_QUARANTINE|DOH_BLOCK|DNS_LOGGING|MODULE_LOCK|SMTP_BLOCK) [[ $v == yes || $v == no ]] || die "$k must be yes or no" ;;
+    *) die "settable: UPLOAD_ALERT_MB <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no)" ;;
   esac
   set_env "$k" "$v"; load_env
   case $k in
-    DOH_BLOCK) cmd_firewall --quiet ;;
+    DOH_BLOCK|SMTP_BLOCK) cmd_firewall --quiet ;;
     DNS_LOGGING) apply_dns_logging ;;
+    MODULE_LOCK) [[ $v == yes ]] && echo "Takes effect at the next reboot (kernel module loading is then locked until the following reboot)."
+                 [[ $v == no && $(sysctl -n kernel.modules_disabled) == 1 ]] && echo "Module loading stays locked until the next reboot." ;;
   esac
   info "$k = $v"
 }
@@ -1333,6 +1769,17 @@ t_quar()    { nft list set inet secbox quarantine4 >/dev/null; }
 t_dnslog()  { journalctl -q -u unbound --since -2h -o cat | has 'info: 1'; }
 t_flowg()   { systemctl is-active --quiet secbox-flowguard.timer; }
 t_listsz()  { local n; n=$(cat "$STATE_DIR/blocklist-count"); case $PRIVACY_LEVEL in standard) (( n > 20000 ));; *) (( n > 100000 ));; esac; }
+t_seal()    { [[ -s $SEAL_FILE && -z $(tamper_check) && -z $(peer_check) ]]; }
+t_fwseal()  { [[ -s $FW_SEAL && $(fw_fingerprint) == "$(cat "$FW_SEAL")" ]]; }
+t_journal() { journal_verify; }
+t_auditlk() { auditctl -s | has -x 'enabled 2'; }
+t_aide()    { [[ -s /var/lib/aide/aide.db ]]; }
+t_hostdns() { [[ $(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf) == 127.0.0.1 ]]; }
+t_modlock() { systemctl is-active --quiet secbox-modlock.service || return 0; [[ $(sysctl -n kernel.modules_disabled) == 1 ]]; }
+t_modbl()   { modprobe -n -v sctp 2>&1 | has 'install /bin/false'; }
+t_loginal() { has secbox-login-alert /etc/pam.d/sshd && has secbox-login-alert /etc/pam.d/login; }
+t_shm()     { findmnt -no OPTIONS /dev/shm | has noexec; }
+t_wdog()    { [[ -z $(watchdog_timers) ]]; }
 t_timers()  { systemctl is-active --quiet secbox-health.timer && systemctl is-active --quiet secbox-daily.timer \
               && systemctl is-active --quiet secbox-weekly.timer; }
 
@@ -1371,6 +1818,19 @@ cmd_selftest() {
     st_check "audit rules loaded" t_audit
     st_check "AppArmor enabled" t_aa
     st_check "secret files locked down (600)" t_perms
+    st_check "AIDE file-integrity baseline present" t_aide
+    st_check "audit rules locked (immutable until reboot)" t_auditlk
+    echo "Self-protection"
+    st_check "tamper seal intact (files, keys, cron, startup, SUID, root accounts, VPN peers)" t_seal
+    st_check "firewall unchanged since SecBox applied it" t_fwseal
+    st_check "monitoring watchdog: all SecBox timers enabled" t_wdog
+    [[ -s $JOURNAL_KEY ]] && st_check "system logs sealed and verified (forward-secure)" t_journal
+    st_check "login alerts for SSH and console logins" t_loginal
+    st_check "server itself uses SecBox's filtered DNS" t_hostdns
+    st_check "unused risky kernel modules blocked (e.g. sctp)" t_modbl
+    st_check "/dev/shm mounted noexec" t_shm
+    [[ $MODULE_LOCK == yes ]] && st_check "kernel module loading locked (rootkit protection)" t_modlock
+    st_check "no programs run from /tmp, /var/tmp, /home (Essential Eight app control)" noexec_mounts_ok
     echo "Availability"
     st_check "automatic security updates on" t_uu
     st_check "clock synchronised" t_time
@@ -1545,6 +2005,13 @@ main() {
     ips)              cmd_ips "$@" ;;
     set)              cmd_set "$@" ;;
     selftest|qa)      cmd_selftest "$@" ;;
+    seal)             cmd_seal "$@" ;;
+    e8|essential-eight) cmd_e8 "$@" ;;
+    e8-assess|assess) need_root e8-assess; exec /usr/local/sbin/secbox-e8 "$@" ;;
+    mfa)              cmd_mfa "$@" ;;
+    backup-test)      cmd_backup_test "$@" ;;
+    tamper-check)     cmd_seal --check ;;
+    modlock)          cmd_modlock "$@" ;;
     update)           cmd_update "$@" ;;
     backups)          cmd_backups "$@" ;;
     restore)          cmd_restore "$@" ;;
@@ -1686,6 +2153,11 @@ stdaccount|Daily account is Standard, not Administrator|Settings > Accounts > Ot
 browser|Browser up to date|Edge: menu > Help and feedback > About. Chrome: menu > Help > About. Remove extensions you don't use.
 lock|Screen locks automatically with PIN/password|Settings > Accounts > Sign-in options: Windows Hello PIN. Settings > System > Power: screen off after 5-10 min.
 mfa|Microsoft account protected with 2FA|account.microsoft.com > Security > Advanced security options > Two-step verification ON.
+macros|E8: Office macros from the internet blocked|Office > File > Options > Trust Center > Trust Center Settings > Macro Settings: "Disable all macros except digitally signed macros". Never click "Enable Content" on a downloaded file.
+appcontrol|E8: Smart App Control (or SmartScreen) blocks unknown apps|Windows Security > App & browser control > Smart App Control: On (needs a clean Windows 11 install; otherwise keep Reputation-based protection fully ON).
+apphard|E8: browser & Office hardened|Edge: Settings > Privacy > Enhanced security: Strict. Office: Trust Center > Protected View: tick all three. Control Panel > Programs > Turn Windows features on/off: untick "Windows PowerShell 2.0".
+patch2w|E8: patches installed within 2 weeks (48h if exploited)|Check Windows Update and app updates (Store > Library > Get updates) at least weekly; restart when asked.
+backup|E8: important files backed up and restore tested|Settings > Accounts > Windows backup (OneDrive) ON, plus a copy on an external drive you unplug afterwards. Restore one file to prove it works.
 EOF
   ;;
   macos) cat <<'EOF'
@@ -1699,6 +2171,9 @@ lock|Password required right after sleep/screensaver|System Settings > Lock Scre
 stdaccount|Daily account is Standard, not Admin|System Settings > Users & Groups > add a Standard user for daily use.
 findmy|Find My Mac on|System Settings > [your name] > iCloud > Find My Mac ON.
 mfa|Apple Account has two-factor authentication|System Settings > [your name] > Sign-In & Security > Two-Factor Authentication ON.
+macros|E8: Office macros blocked (if Microsoft Office installed)|Word/Excel > Settings > Security: "Disable all macros without notification" (or signed only). Never enable content in downloaded files.
+patch2w|E8: patches installed within 2 weeks (48h if exploited)|System Settings > General > Software Update weekly; App Store > Updates; restart when asked.
+backup|E8: Time Machine backup on and restore tested|System Settings > General > Time Machine > Add Backup Disk (unplug it afterwards). Restore one file via Time Machine to prove it works.
 EOF
   ;;
   ios) cat <<'EOF'
@@ -1711,6 +2186,7 @@ findmy|Find My iPhone on|Settings > [your name] > Find My > Find My iPhone ON (i
 mfa|Apple Account two-factor authentication on|Settings > [your name] > Sign-In & Security > Two-Factor Authentication.
 profiles|No unknown profiles or device management|Settings > General > VPN & Device Management: remove anything you didn't install (keep WireGuard).
 safety|App permissions reviewed (Safety Check)|Settings > Privacy & Security > Safety Check > Manage Sharing & Access: remove access you don't recognise.
+backup|E8: iCloud Backup on|Settings > [your name] > iCloud > iCloud Backup > ON, then Back Up Now.
 EOF
   ;;
   android) cat <<'EOF'
@@ -1723,6 +2199,7 @@ unknownapps|"Install unknown apps" allowed for no app|Settings > Apps > Special 
 lock|Strong screen lock (PIN 6+ / password)|Settings > Security > Screen lock. Avoid pattern or 4-digit PIN.
 findmy|Find My Device on|Settings > Google > Find My Device > ON.
 mfa|Google account 2-Step Verification on|myaccount.google.com > Security > 2-Step Verification. Add a passkey.
+backup|E8: Google One / device backup on|Settings > Google > Backup > Backup by Google One ON, then Back up now.
 EOF
   ;;
   linux) cat <<'EOF'
@@ -1734,6 +2211,8 @@ wgboot|WireGuard starts at boot|sudo systemctl enable --now wg-quick@secbox
 ssh|SSH server off, or keys-only|If you don't need it: sudo systemctl disable --now ssh. Otherwise set PasswordAuthentication no.
 user|Daily user is not root; sudo asks for a password|Never log in as root. Check: sudo -k; sudo true (should ask for your password).
 lock|Screen locks automatically|Settings > Privacy > Screen Lock: automatic lock on, delay 5 min or less.
+noexec|E8: programs can't run from /tmp or home downloads|Add "nosuid,nodev,noexec" to /tmp (and /var/tmp, /dev/shm) in /etc/fstab, then reboot. Keep AppArmor enabled (sudo aa-status).
+backup|E8: backups automatic, offline copy, restore tested|Ubuntu: Deja Dup (Backups app) to an external drive you unplug afterwards; restore one file to prove it works.
 EOF
   ;;
   privacy_windows) cat <<'EOF'
@@ -2152,6 +2631,10 @@ menu_monitor() {
   while true; do
     c=$(menu "Monitoring, alerts & logs" \
       health  "Run health check now" \
+      e8      "Essential Eight (ACSC) compliance report" \
+      tamper  "Tamper check (keys, cron, startup, SUID, VPN peers)" \
+      mfa     "SSH multi-factor authentication status" \
+      restore "Test that the newest backup restores" \
       events  "Security events (logins, bans, admin use, file changes)" \
       report  "Last daily security report" \
       audit   "Security audit of this server (Lynis score, 1-3 min)" \
@@ -2163,6 +2646,10 @@ menu_monitor() {
       back    "<- Back") || return
     case $c in
       health)  show_cmd "Health check" "$SB" health ;;
+      e8)      show_cmd "Essential Eight" "$SB" e8 ;;
+      tamper)  show_cmd "Tamper check" "$SB" tamper-check ;;
+      mfa)     show_cmd "SSH MFA" "$SB" mfa status ;;
+      restore) show_cmd "Backup restore test" "$SB" backup-test ;;
       events)  show_cmd "Security events" "$SB" events ;;
       report)  if [[ -f $STATE_DIR/daily-last.txt ]]; then local t; t=$(mktemp); cp "$STATE_DIR/daily-last.txt" "$t"; show_text "Daily report" "$t"; rm -f "$t"
                else msg "No daily report yet (it runs about 5 am Brisbane time)."; fi ;;
@@ -2247,6 +2734,146 @@ EOF
   show_text "Help" "$tmp"; rm -f "$tmp"
 }
 
+# ----------------------------------------------------------------------------- Essential Eight assessment
+E8A() { "$SB" e8-assess "$@"; }
+e8_about() {
+  local t; t=$(mktemp)
+  { echo "THE ESSENTIAL EIGHT"
+    echo
+    echo "The Australian Cyber Security Centre's eight most effective ways to stop cyber attacks."
+    echo "Each is scored 'Not yet' or 'Maturity Level One'. Level One is the realistic target for"
+    echo "most small businesses: it blocks the common, opportunistic attacks that hit them most."
+    echo
+    E8A strategies | while IFS='|' read -r k imp name what; do echo "$imp. $name"; echo "   $what"; echo; done
+    echo "HOW THIS ASSESSMENT WORKS"
+    echo "  1. Business-wide questions: MFA, backups, admin rights, policies (answer once)."
+    echo "  2. Device questions: patching, macros, app control - one round per computer/phone."
+    echo "  3. SecBox checks its own gateway automatically (it is an internet-facing server)."
+    echo "  4. You get a score per strategy and a fix list ordered by importance."
+    echo "  5. Save the result each month with a note, to show improvement over time."
+    echo "  6. Print the report for your insurer, adviser or clients."
+    echo
+    echo "Answer honestly: 'Not sure' counts as not met until you check. 'N/A' is only for"
+    echo "things that genuinely don't exist (e.g. no Microsoft Office on that device)."
+  } >"$t"; show_text "About the Essential Eight" "$t"; rm -f "$t"
+}
+e8_profile() {
+  local v
+  v=$(input "Business name (shown on the report):" "$(E8A profile | sed -n 's/^name=//p')") || return; E8A profile name "$v"
+  v=$(input "Prepared by (your name and role):" "$(E8A profile | sed -n 's/^preparer=//p')") || return; E8A profile preparer "$v"
+  v=$(input "Contact (email or phone, optional):" "$(E8A profile | sed -n 's/^contact=//p')") || return; E8A profile contact "$v"
+  msg "Saved. These details appear at the top of the printable report."
+}
+e8_walk() { # target scope [os] [only_open]   -> asks each question; Cancel stops (answers so far are kept)
+  local target=$1 scope=$2 os=${3:-} only=${4:-all} qs n=0 i=0 cur sel sname lbl answers
+  qs=$(E8A questions "$scope" "$os")
+  n=$(grep -c . <<<"$qs" || true)
+  while IFS='|' read -r _ strat w _ id title q fix; do
+    i=$((i+1))
+    answers=$(E8A answers "$target")
+    cur=$(awk -F= -v k="$id" '$1==k{print $2}' <<<"$answers")
+    [[ $only == open && $cur =~ ^(yes|na|no)$ ]] && continue
+    sname=$(E8A strategies | awk -F'|' -v k="$strat" '$1==k{print $3}')
+    lbl="(not answered yet)"; [[ -n $cur ]] && lbl="(current answer: $cur)"
+    local args=(yes "Yes - this is true now" OFF no "No" OFF unsure "Not sure" OFF na "Not applicable" OFF)
+    local j; for j in 0 3 6 9; do [[ ${args[$j]} == "$cur" ]] && args[$((j+2))]=ON; done
+    [[ -z $cur ]] && args[2]=ON
+    size
+    sel=$(wt --title "Essential Eight - $sname  ($i of $n)" --radiolist \
+      "$q\n\n$lbl\n\nSPACE selects, ENTER saves and moves on, ESC/Cancel stops (answers so far are kept)." \
+      "$H" "$W" 4 "${args[@]}" <"${SECBOX_TTY:-/dev/tty}") || return 0
+    [[ -n $sel ]] && E8A answer "$target" "$id" "$sel" >/dev/null
+  done <<<"$qs"
+  return 0
+}
+e8_business() {
+  local only; only=$(menu "Business-wide questions (MFA, backups, admin rights, policies)" \
+    all  "Go through every business question" \
+    open "Only questions not yet answered or answered 'Not sure'") || return
+  e8_walk business business "" "$only"
+  show_cmd "Maturity scores" "$SB" e8-assess score
+}
+e8_pick_device() { # -> name
+  local items=() n os known=" "
+  while read -r n os; do [[ -n $n ]] && { items+=("$n" "assessed: $(os_label "$os")"); known+="$n "; }; done < <(E8A device list)
+  while read -r n; do
+    [[ -n $n && $known != *" $n "* ]] && items+=("$n" "SecBox VPN device - not assessed yet")
+  done < <(device_names)
+  items+=("+new" "A device not on the VPN (office PC, work laptop, staff phone...)")
+  local sel; sel=$(menu "Which device are you assessing?" "${items[@]}") || return 1
+  if [[ $sel == +new ]]; then
+    sel=$(input "Short name for this device (letters, numbers, - or _), e.g. reception-pc:") || return 1
+    [[ $sel =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { msg "Use 1-32 letters, numbers, - or _"; return 1; }
+  fi
+  echo "$sel"
+}
+e8_device() {
+  local name os prev only
+  name=$(e8_pick_device) || return
+  prev=$(E8A device list | awk -v n="$name" '$1==n{print $2}')
+  [[ -z $prev ]] && prev=$(cat "$DEV_DIR/$name.os" 2>/dev/null || true)
+  [[ $prev == router ]] && prev=""
+  size
+  os=$(wt --title "$TITLE" --default-item "${prev:-windows}" --menu "What kind of device is '$name'?" "$H" "$W" "$L" \
+        windows "Windows PC / laptop" macos "Mac" linux "Linux PC" ios "iPhone / iPad" android "Android phone / tablet") || return
+  E8A device add "$name" "$os" >/dev/null
+  only=$(menu "Device questions for '$name' (patching, macros, app control, admin, backups)" \
+    all  "Go through every question for this device" \
+    open "Only questions not yet answered or answered 'Not sure'") || return
+  e8_walk "device:$name" device "$os" "$only"
+  show_cmd "Maturity scores" "$SB" e8-assess score
+}
+e8_device_remove() {
+  local items=() n os
+  while read -r n os; do [[ -n $n ]] && items+=("$n" "$(os_label "$os")"); done < <(E8A device list)
+  (( ${#items[@]} )) || { msg "No devices in the assessment yet."; return; }
+  n=$(menu "Remove which device from the assessment? (e.g. sold or retired)" "${items[@]}") || return
+  ask_no "Remove '$n' and its answers from the Essential Eight assessment?" || return
+  E8A device remove "$n" >/dev/null; msg "'$n' removed from the assessment."
+}
+e8_save() {
+  local note
+  note=$(input "Save today's result to the progress history.\n\nNote (what changed since last time? e.g. 'MFA on for all email; Windows 11 upgrade done'):") || return
+  local t; t=$(mktemp); { E8A save "$note"; echo; E8A history; } >"$t" 2>&1; show_text "Progress saved" "$t"; rm -f "$t"
+}
+e8_report() {
+  local t; t=$(mktemp)
+  { E8A report --export; echo; echo "--------------------------------------------------------------------"; echo; E8A report --text; } >"$t" 2>&1
+  show_text "Printable Essential Eight report" "$t"; rm -f "$t"
+}
+menu_e8() {
+  local c
+  while true; do
+    c=$(menu "Essential Eight assessment (ACSC) - is the business at Maturity Level One?" \
+      about    "What is the Essential Eight? (read this first)" \
+      profile  "Business details for the report" \
+      business "1. Business-wide questions (MFA, backups, admin rights)" \
+      device   "2. Device questions (patching, macros, app control) - one per device" \
+      scores   "3. Maturity score per strategy (Not yet / Level One)" \
+      fixes    "4. Fix list - plain-English steps, most important first" \
+      save     "5. Save this month's result with a note (progress tracking)" \
+      history  "   Progress history - improvement month to month" \
+      report   "6. Printable report (insurer, adviser, clients)" \
+      gateway  "   Technical check of this SecBox gateway" \
+      remove   "   Remove a device from the assessment" \
+      back     "<- Back") || return
+    case $c in
+      about)    e8_about ;;
+      profile)  e8_profile ;;
+      business) e8_business ;;
+      device)   e8_device ;;
+      scores)   show_cmd "Maturity scores" "$SB" e8-assess score ;;
+      fixes)    show_cmd "Fix list" "$SB" e8-assess fixes ;;
+      save)     e8_save ;;
+      history)  show_cmd "Progress history" "$SB" e8-assess history ;;
+      report)   e8_report ;;
+      gateway)  show_cmd "Essential Eight - gateway check" "$SB" e8 ;;
+      remove)   e8_device_remove ;;
+      back)     return ;;
+    esac
+  done
+}
+
 main() {
   [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
   command -v whiptail >/dev/null || { echo "whiptail is missing: sudo apt install whiptail"; exit 1; }
@@ -2258,6 +2885,7 @@ main() {
       status  "Status dashboard" \
       devices "VPN devices — add, QR code, revoke" \
       review  "Device security & privacy review — find & fix weak spots" \
+      e8      "Essential Eight assessment — maturity score, fix list, printable report" \
       data    "Data & leak protection — monitor & stop data leaving devices" \
       protect "Protection settings — SSH, isolation, website blocking" \
       monitor "Monitoring, alerts & logs" \
@@ -2268,6 +2896,7 @@ main() {
       status)  show_cmd "Status dashboard" "$SB" status ;;
       devices) menu_devices ;;
       review)  menu_review ;;
+      e8)      menu_e8 ;;
       data)    menu_data ;;
       protect) menu_protection ;;
       monitor) menu_monitor ;;
@@ -2283,6 +2912,484 @@ main() {
 [[ ${BASH_SOURCE[0]} == "$0" ]] && main "$@"
 SECBOX_PANEL_EOF
 chmod 750 /usr/local/sbin/secbox-panel
+cat >/usr/local/sbin/secbox-e8 <<'SECBOX_E8_EOF'
+#!/usr/bin/env bash
+# =============================================================================
+#  secbox-e8 — Essential Eight self-assessment for a small business
+#  (ACSC Essential Eight Maturity Model, Maturity Level One)
+#
+#  Business-wide questions + per-device questions + live checks of the SecBox
+#  gateway itself -> a maturity score per strategy (Not yet / Level One), a fix
+#  list ordered by importance, dated progress history, and a printable report.
+#
+#  Used by the control panel (sudo secbox panel -> Essential Eight assessment);
+#  also scriptable:  sudo secbox e8-assess help
+# =============================================================================
+set -euo pipefail
+umask 077
+
+STATE_DIR="${SECBOX_STATE:-/var/lib/secbox}"
+E8_DIR="${SECBOX_E8_DIR:-$STATE_DIR/e8}"
+ENV_FILE="${SECBOX_ETC:-/etc/secbox}/secbox.env"
+SB="${SECBOX_BIN:-/usr/local/sbin/secbox}"
+MODEL="ACSC Essential Eight Maturity Model (November 2023), Maturity Level One"
+
+die() { echo "secbox-e8: error: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "run as root: sudo secbox e8-assess $*"; }
+
+# ----------------------------------------------------------------------------- strategies
+# key | importance (1 = do first) | name | what it means in plain English
+strategies() { cat <<'EOF'
+mfa|1|Multi-factor authentication|Logins need a second proof (an app code, passkey or key) as well as a password, so stolen passwords alone don't work.
+backups|2|Regular backups|Important data can be restored after ransomware, theft, failure or mistakes, from a copy attackers can't delete.
+patch_os|3|Patch operating systems|Windows, macOS, phones, routers and servers get security fixes quickly and are still supported.
+patch_apps|4|Patch applications|Browsers, Office, PDF readers, email apps and online systems get security fixes quickly; unsupported software is removed.
+admin|5|Restrict administrative privileges|Few people have admin rights, and they use a separate admin account only for admin work.
+hardening|6|User application hardening|Browsers block web ads and Java, and users can't weaken browser security settings.
+macros|7|Restrict Microsoft Office macros|Macros (small programs inside Office files, a favourite malware trick) are off unless needed and always blocked in files from the internet.
+appctl|8|Application control|Computers only run approved programs; nothing runs from downloads, user folders or temp folders.
+EOF
+}
+strat_field() { strategies | awk -F'|' -v k="$1" -v f="$2" '$1==k{print $f}'; }
+strat_name() { strat_field "$1" 3; }
+
+# ----------------------------------------------------------------------------- question bank
+# scope | strategy | weight (3 critical, 2 important, 1 needed) | OS (device scope) | id | fix-list title | question | plain-English fix
+questions_all() { cat <<'EOF'
+business|mfa|3|-|b_mfa_email|Turn on MFA for every staff email account|Do ALL staff email accounts (Microsoft 365, Google Workspace, etc.) require MFA - an authenticator app code, passkey or security key - at sign-in?|Microsoft 365: admin centre > Users > Multi-factor authentication (or turn on Security defaults). Google Workspace: Admin console > Security > 2-Step Verification > Enforce. Use an authenticator app or passkey rather than SMS where you can.
+business|mfa|3|-|b_mfa_finance|Turn on MFA for banking, accounting and payroll|Do online banking, accounting and payroll services (e.g. your bank, Xero, MYOB, QuickBooks) require MFA for every user?|In each service's security settings switch on two-step / multi-factor login for every user. Give each person their own login - no shared accounts.
+business|mfa|2|-|b_mfa_cloud|Turn on MFA for cloud services holding business data|Do other online services that hold business or customer data (cloud storage, CRM, website/e-commerce admin, domain registrar) require MFA?|List your online services, then switch on MFA in each one's security settings. If a service holding sensitive data cannot do MFA, plan to replace it.
+business|mfa|2|-|b_mfa_remote|Require MFA for remote access|Does every way of reaching the business remotely (VPN, remote desktop tools, admin portals) require MFA?|Turn on 2FA in remote-access tools (TeamViewer, AnyDesk, etc.). Never expose Windows Remote Desktop (RDP) directly to the internet. This SecBox server: sudo secbox mfa enable.
+business|backups|3|-|b_bak_auto|Set up automatic backups of all important data|Are important data, software settings and configurations (files, email, accounting, website) backed up AUTOMATICALLY, as often as the business can afford to lose (e.g. daily)?|Turn on automatic backups. Microsoft 365 and Google Workspace need a separate backup service (the recycle bin is not a backup). PCs: OneDrive/Time Machine plus an external drive. Accounting and website: use the provider's backup or a scheduled export.
+business|backups|3|-|b_bak_offline|Keep one backup copy where ransomware can't reach it|Is at least one backup copy kept offline, off-site or in an immutable (cannot-be-deleted) cloud backup that staff accounts and ransomware cannot change?|Keep a copy that is disconnected after each backup (external drive, rotated off-site) or use a cloud backup with version locking/immutability. Ransomware deletes every backup it can reach.
+business|backups|3|-|b_bak_test|Test-restore from backup and record the date|Have you RESTORED something from backup in the last 6 months to prove the backups work?|Restore a few files and one mailbox item to a different location and check they open. Write down the date. Repeat at least every 6 months (put it in the calendar).
+business|backups|2|-|b_bak_access|Stop ordinary staff accounts deleting backups|Can only designated people, using a separate account, delete or change backups (ordinary staff accounts cannot)?|Make backup storage manageable only from a dedicated admin account. Ordinary staff accounts may restore their own files but must not be able to delete or change backups.
+business|backups|1|-|b_bak_retain|Keep backups long enough (30+ days)|Are backups kept long enough to recover from a problem discovered weeks later (at least 30 days)?|Set backup retention to at least 30 days (90 is better) in your backup service.
+business|backups|1|-|b_bak_sync|Back up related systems to the same point in time|Do backups of related systems (e.g. files, email and accounting) run at the same time, so everything can be restored to the same day?|Schedule all backups for the same time (e.g. every night at 11 pm).
+business|patch_os|3|-|b_pat_network|Update (or replace) the router, Wi-Fi and firewall|Are the internet router/modem, Wi-Fi access points and any firewall running current firmware and still supported by the maker?|Log in to each device's admin page and install firmware updates (turn on automatic updates if offered). Replace equipment the maker no longer updates. Change any default admin passwords.
+business|patch_apps|2|-|b_pat_assets|Keep a list of all devices and software|Do you keep an up-to-date list of every device and the main software the business uses (reviewed at least every 2 weeks)?|Make a simple spreadsheet: device, owner, operating system, key apps, who looks after it. SecBox's device list is a starting point. Review it every 2 weeks.
+business|patch_apps|3|-|b_pat_online|Patch your website and online systems within 2 weeks|Are online systems the business runs (website, WordPress and plugins, booking or shop systems) patched within 2 weeks - or within 48 hours when a fix is urgent?|Turn on automatic updates for your website platform and plugins, or get your web provider to confirm in writing that they patch within 2 weeks (48 hours for urgent fixes). Remove unused plugins.
+business|patch_apps|1|-|b_pat_check|Check updates on all devices every week|Does someone check at least weekly that updates are installing on every device (or get a report that does)?|Set a weekly 10-minute reminder: check each computer's and phone's update screen, and read SecBox's daily report.
+business|admin|3|-|b_adm_separate|Give admins a separate admin-only account|Do people with admin rights use a SEPARATE admin account only for admin tasks - never for email, web browsing or daily work?|Give each admin two accounts: a normal one for email, web and daily work, and an admin one used only to install software or change settings. Microsoft 365: create separate admin accounts (e.g. admin-sam@...).
+business|admin|2|-|b_adm_list|List and approve everyone with admin access|Do you know exactly who has admin access to computers, Microsoft 365/Google admin, the website and other key systems - and has each been approved?|Write down admin accounts per system. Remove admin rights from anyone who doesn't need them. New admin access only after the business owner approves it.
+business|admin|1|-|b_adm_review|Review admin access yearly and when staff leave|Is admin access reviewed at least once a year and removed straight away when someone leaves or changes role?|Add a yearly calendar reminder to review admin lists, and add 'remove access' to your staff-leaving checklist.
+business|macros|2|-|b_mac_policy|Decide who needs macros (usually nobody) and set it by policy|Is it business policy that Office macros are OFF for everyone who doesn't need them, and that macros in files from the internet or email are never enabled?|Decide who genuinely needs macros (usually nobody in a small business). Microsoft 365: use Intune or Group Policy to block macros from the internet and disable macros for everyone else. Tell staff: never click 'Enable Content'.
+business|hardening|1|-|b_hard_policy|Manage browser security settings centrally|Are browser security settings set centrally (Microsoft 365/Intune, Google admin) or are staff on standard accounts so they can't weaken them?|Use Edge or Chrome management policies to lock security settings, or at least make sure staff use standard (non-admin) accounts.
+business|appctl|1|-|b_ac_approve|Only allow approved software|Is new software only installed when approved (staff can't install programs themselves)?|Agree a short list of approved software. Staff use standard accounts so they cannot install programs without an admin.
+device|patch_os|3|windows,macos,linux,ios,android|d_os_upd|Install operating system updates (within a month, 2 weeks if urgent)|Are operating system updates installed - none waiting longer than a month (2 weeks for urgent fixes) - with automatic updates on?|Windows: Settings > Windows Update. Mac: System Settings > General > Software Update. iPhone/iPad: Settings > General > Software Update. Android: Settings > System > Software update. Install everything, restart, and turn on automatic updates.
+device|patch_os|3|windows,macos,linux,ios,android|d_os_sup|Replace or upgrade an unsupported operating system|Is the operating system version still supported by its maker (e.g. Windows 11, a current macOS, a phone still receiving updates)?|Windows 10 support ended in October 2025: upgrade to Windows 11 or buy Extended Security Updates. Replace computers and phones the maker no longer updates.
+device|patch_apps|3|windows,macos,linux|d_pat_apps|Update the browser, Office, PDF reader and security software|Are the web browser, Office/email app, PDF reader and security software updated within the last 2 weeks, with automatic updates on?|Open each app's About or Update page and update it; turn on automatic updates. Windows: Microsoft Store > Library > Get updates. Mac: App Store > Updates.
+device|patch_apps|2|windows,macos,linux|d_pat_unsup|Remove unsupported software|Has unsupported software been removed (e.g. Office 2016/2019, Internet Explorer, Adobe Flash, old Java, old PDF readers)?|Uninstall anything the maker no longer supports and replace it with a current version.
+device|patch_apps|2|ios,android|d_pat_mobile|Turn on automatic app updates|Are apps set to update automatically, with nothing waiting longer than 2 weeks?|iPhone/iPad: Settings > App Store > App Updates ON. Android: Play Store > profile > Settings > Network preferences > Auto-update apps.
+device|admin|3|windows,macos,linux|d_adm_std|Make the everyday account a standard (non-admin) account|Is the account used every day on this device a STANDARD account (not an administrator)?|Create a separate admin account first. Then Windows: Settings > Accounts > Other users > Change account type > Standard User. Mac: System Settings > Users & Groups.
+device|admin|2|windows,macos,linux|d_adm_web|Never browse or read email as admin|Is this device's admin account never used for email or web browsing (only to install software or change settings)?|Use the admin account only to approve installs and settings changes; do everything else in the standard account.
+device|appctl|3|windows|d_ac_win|Turn on application control (Smart App Control / WDAC / AppLocker)|Is application control on, so only approved or trusted programs can run (at minimum nothing from Downloads, user folders or Temp)?|Windows 11: Windows Security > App & browser control > Smart App Control > On (needs a clean install). Businesses with Microsoft 365 Business Premium: use Intune App Control for Business or AppLocker to allow only approved apps.
+device|appctl|3|macos|d_ac_mac|Restrict apps to the App Store and identified developers|Is Gatekeeper set to 'App Store and identified developers' and the daily user unable to override it (standard account)?|System Settings > Privacy & Security > Security > 'App Store and identified developers'. Use a standard account so warnings can't be bypassed without an admin password.
+device|appctl|2|linux|d_ac_linux|Stop programs running from temp and home folders|Are /tmp, /var/tmp and home folders mounted 'noexec' (or another allow-listing tool in use)?|Add nosuid,nodev,noexec to /tmp, /var/tmp and /dev/shm (and /home if practical) in /etc/fstab and reboot. Keep AppArmor enabled.
+device|appctl|2|ios,android|d_ac_mobile|Only install apps from the official store|Are apps only installed from the official app store (no 'unknown sources', sideloading or unrecognised profiles)?|Android: Settings > Apps > Special app access > Install unknown apps: Not allowed for every app. iPhone/iPad: Settings > General > VPN & Device Management - remove anything you didn't install.
+device|macros|3|windows,macos|d_mac_inet|Block macros in files from the internet|If Microsoft Office is installed: are macros in files from the internet or email blocked? (Answer N/A if no Office.)|Microsoft 365 blocks these by default - keep it that way. Check: Trust Center > Macro Settings is 'Disable all macros except digitally signed macros' (or set by policy). Never click 'Enable Content' on a downloaded file.
+device|macros|2|windows,macos|d_mac_off|Disable macros for users who don't need them|If Office is installed: are macros disabled for this user unless they genuinely need them? (N/A if no Office.)|Word/Excel: File > Options > Trust Center > Trust Center Settings > Macro Settings > 'Disable all macros without notification' (set by policy where possible).
+device|macros|1|windows|d_mac_av|Make sure antivirus scans Office macros|If Office is installed: is Microsoft Defender (or other antivirus) real-time protection on, so macros are scanned? (N/A if no Office.)|Windows Security > Virus & threat protection > Manage settings: Real-time protection ON. Defender scans Office macros automatically.
+device|macros|1|windows,macos|d_mac_lock|Stop users changing macro settings|If Office is installed: are users unable to change macro security settings (locked by policy)? (N/A if no Office.)|Set macro settings through Microsoft 365 / Intune / Group Policy so the Trust Center options are locked (greyed out).
+device|hardening|2|windows,macos,linux,ios,android|d_hard_ads|Connect the device to SecBox so web ads are blocked|Is this device connected to SecBox (or another ad blocker), so web ads - a common way malware spreads - are blocked?|Add the device to SecBox (panel > VPN devices > Add) and keep the VPN always on (Always-on VPN / On-Demand / kill switch).
+device|hardening|2|windows,macos,linux|d_hard_java|Remove Java from browsers and disable Internet Explorer|Is Java not available to web browsers, and Internet Explorer 11 disabled or removed?|Uninstall Java unless a business app needs it (it is never needed in the browser). Windows 10: Turn Windows features on or off > untick Internet Explorer 11.
+device|hardening|1|windows,macos,linux|d_hard_lock|Lock browser security settings|Are users unable to change the browser's security settings (managed by policy, or using a standard account)?|Use Edge/Chrome management (Microsoft 365/Intune or Google admin) to lock security settings.
+device|backups|2|windows,macos,linux,ios,android|d_bak|Back up this device's important files automatically|Are this device's important files backed up automatically (OneDrive/Google Drive sync, Time Machine, iCloud or Google backup)?|Windows: Settings > Accounts > Windows backup. Mac: Time Machine. iPhone: Settings > [your name] > iCloud > iCloud Backup. Android: Settings > Google > Backup.
+EOF
+}
+# Live checks of the SecBox gateway (an internet-facing server the business runs)
+gateway_items() { cat <<'EOF'
+gateway|mfa|3|-|g_mfa|Turn on MFA for the SecBox server's SSH login|SecBox gateway: SSH login requires key + authenticator code|Run: sudo secbox mfa enable  - scan the QR code into an authenticator app, test a new login, then: sudo secbox mfa confirm
+gateway|patch_os|3|-|g_patch_os|Patch the SecBox server within 48 hours|SecBox gateway: no security update waiting more than 48 hours, OS still supported|Run: sudo secbox update. If the OS is near end of life: sudo do-release-upgrade (take a Vultr snapshot first).
+gateway|patch_apps|2|-|g_patch_apps|Keep automatic patching on for the SecBox server|SecBox gateway: automatic security patching on and working|Run: sudo secbox selftest and sudo secbox update.
+gateway|backups|2|-|g_backups|Back up the SecBox server and test the restore|SecBox gateway: daily encrypted backup and restore tested this week|Run: sudo secbox backup-test. Also enable Vultr Automatic Backups and download a copy: sudo secbox backup --export
+gateway|admin|2|-|g_admin|Fix admin-access settings on the SecBox server|SecBox gateway: no root SSH, su limited to admins, no inactive admin accounts|Run: sudo secbox e8 to see which part failed.
+gateway|hardening|1|-|g_hardening|Remove desktop apps from the SecBox server|SecBox gateway: no browser, Office or Java installed|Uninstall them: the gateway should run nothing but SecBox.
+gateway|appctl|1|-|g_appctl|Re-apply app control on the SecBox server|SecBox gateway: nothing can run from /tmp, /var/tmp, /dev/shm or /home|Re-run the SecBox installer, then reboot.
+EOF
+}
+
+OSES="windows macos linux ios android"
+os_label() { case $1 in windows) echo "Windows PC";; macos) echo "Mac";; linux) echo "Linux PC";; ios) echo "iPhone/iPad";; android) echo "Android";; *) echo "$1";; esac; }
+valid_dev() { [[ ${1:-} =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "device name: 1-32 letters, numbers, - or _"; }
+valid_os() { [[ " $OSES " == *" ${1:-} "* ]] || die "device type must be one of: $OSES"; }
+
+questions() { # scope [os]
+  case $1 in
+    business) questions_all | awk -F'|' '$1=="business"' ;;
+    device)   questions_all | awk -F'|' -v os="${2:-}" '$1=="device" && ("," $4 ",") ~ ("," os ",")' ;;
+    gateway)  gateway_items ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------- storage
+ans_file() { # target -> file   (business | device:<name>)
+  case $1 in
+    business) echo "$E8_DIR/business.ans" ;;
+    device:*) valid_dev "${1#device:}"; echo "$E8_DIR/devices/${1#device:}.ans" ;;
+    *) die "target must be 'business' or 'device:<name>'" ;;
+  esac
+}
+get_ans() { local f; f=$(ans_file "$1"); awk -F= -v k="$2" '$1==k{v=$2} END{print v}' "$f" 2>/dev/null || true; }
+set_ans() { # target id value
+  local f tmp; f=$(ans_file "$1")
+  [[ $3 =~ ^(yes|no|unsure|na|clear)$ ]] || die "answer must be yes, no, unsure, na or clear"
+  install -d -m 700 "$(dirname "$f")"; touch "$f"
+  tmp=$(mktemp); grep -v "^$2=" "$f" >"$tmp" || true
+  [[ $3 == clear ]] || echo "$2=$3" >>"$tmp"
+  echo "_updated=$(date '+%F %H:%M')" >>"$tmp"
+  grep -v '^_updated=' "$tmp" | sort >"$f.new"; tail -1 "$tmp" >>"$f.new"; mv "$f.new" "$f"; rm -f "$tmp"
+}
+dev_os() { cat "$E8_DIR/devices/$1.os" 2>/dev/null || true; }
+devices() { local f; for f in "$E8_DIR"/devices/*.os; do [[ -e $f ]] && basename "$f" .os; done; return 0; }
+profile_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); v=$0} END{print v}' "$E8_DIR/profile" 2>/dev/null || true; }
+clean_text() { printf '%s' "$1" | tr -d '\000-\010\013-\037\177' | tr '\t\n' '  ' | cut -c1-300; }
+
+# ----------------------------------------------------------------------------- scoring
+gateway_facts() { # live gateway checks, cached for 2 minutes (a report evaluates several times)
+  local c="$E8_DIR/.gateway-facts"
+  if [[ -s $c && $(( $(date +%s) - $(stat -c %Y "$c") )) -lt 120 ]]; then cat "$c"; return; fi
+  "$SB" e8 --facts 2>/dev/null >"$c.tmp" || true; mv "$c.tmp" "$c"; cat "$c"
+}
+# Emits one line per applicable item:
+#   strategy|weight|id|where|status|title|fix      status: met | gap | unsure | todo
+evaluate() {
+  local scope strat w os id title q fix a d dos
+  local facts; facts=$(gateway_facts)
+  while IFS='|' read -r scope strat w os id title q fix; do
+    a=$(get_ans business "$id")
+    case $a in yes|na) a=met;; no) a=gap;; unsure) a=unsure;; *) a=todo;; esac
+    echo "$strat|$w|$id|Business|$a|$title|$fix"
+  done < <(questions business)
+  for d in $(devices); do
+    dos=$(dev_os "$d")
+    while IFS='|' read -r scope strat w os id title q fix; do
+      a=$(get_ans "device:$d" "$id")
+      case $a in yes|na) a=met;; no) a=gap;; unsure) a=unsure;; *) a=todo;; esac
+      echo "$strat|$w|$id|$d ($(os_label "$dos"))|$a|$title|$fix"
+    done < <(questions device "$dos")
+  done
+  while IFS='|' read -r scope strat w os id title q fix; do
+    a=$(awk -F= -v k="$strat" '$1==k{print $2}' <<<"$facts")
+    case $a in ok) a=met;; gap) a=gap;; *) a=todo;; esac
+    echo "$strat|$w|$id|SecBox gateway|$a|$title|$fix"
+  done < <(questions gateway)
+}
+
+# strategy|importance|name|level|met|total|gaps|todo|note
+score_lines() {
+  local ev; ev=$(evaluate)
+  local ndev; ndev=$(devices | grep -c . || true)
+  local key imp name rest met total gaps todo level note
+  while IFS='|' read -r key imp name rest; do
+    met=$(awk -F'|' -v k="$key" '$1==k && $5=="met"' <<<"$ev" | grep -c . || true)
+    total=$(awk -F'|' -v k="$key" '$1==k' <<<"$ev" | grep -c . || true)
+    gaps=$(awk -F'|' -v k="$key" '$1==k && ($5=="gap" || $5=="unsure")' <<<"$ev" | grep -c . || true)
+    todo=$(awk -F'|' -v k="$key" '$1==k && $5=="todo"' <<<"$ev" | grep -c . || true)
+    level="Not yet"; note=""
+    if (( ndev == 0 )) && [[ $key != mfa && $key != backups ]]; then note="no devices assessed yet"
+    elif (( todo > 0 )); then note="$todo question(s) not answered"
+    elif (( gaps > 0 )); then note="$gaps gap(s) to fix"
+    else level="Maturity Level One"; note="all Level One requirements met"; fi
+    (( ndev == 0 )) && [[ $level == "Maturity Level One" ]] && [[ $key == mfa || $key == backups ]] && note+=" (business-wide; add devices for a full picture)"
+    echo "$key|$imp|$name|$level|$met|$total|$gaps|$todo|$note"
+  done < <(strategies)
+}
+
+# Fix list: gaps (and 'not sure') grouped by item, most important first.
+#   rank|weight|strategy name|title|where (comma list)|fix|status
+fix_lines() {
+  evaluate | awk -F'|' '$5=="gap" || $5=="unsure"' | while IFS='|' read -r strat w id where st title fix; do
+    echo "$((4 - w))|$(strat_field "$strat" 2)|$id|$(strat_name "$strat")|$where|$st|$title|$fix"
+  done | sort -t'|' -k1,1n -k2,2n -k3,3 | awk -F'|' '
+    { key=$3; if (!(key in seen)) { seen[key]=1; order[++n]=key; w[key]=$1; s[key]=$4; t[key]=$7; f[key]=$8; st[key]=$6; where[key]=$5 }
+      else { where[key]=where[key] ", " $5; if ($6=="gap") st[key]="gap" } }
+    END { for (i=1;i<=n;i++) { k=order[i]; print i "|" (4-w[k]) "|" s[k] "|" t[k] "|" where[k] "|" f[k] "|" st[k] } }'
+}
+weight_word() { case $1 in 3) echo "Critical";; 2) echo "Important";; *) echo "Needed";; esac; }
+
+# ----------------------------------------------------------------------------- outputs
+cmd_score() {
+  local key imp name level met total gaps todo note n1=0
+  printf '%-36s %-20s %s\n' "STRATEGY" "MATURITY" "PROGRESS"
+  while IFS='|' read -r key imp name level met total gaps todo note; do
+    [[ $level == "Maturity Level One" ]] && n1=$((n1+1))
+    printf '%-36s %-20s %s\n' "$name" "$level" "$met/$total met - $note"
+  done < <(score_lines)
+  echo
+  echo "$n1 of 8 strategies at Maturity Level One. (Level One is the realistic target for most small businesses.)"
+}
+cmd_fixes() {
+  local rank w sname title where fix st n=0
+  echo "FIX LIST - most important first"
+  echo
+  while IFS='|' read -r rank w sname title where fix st; do
+    n=$((n+1))
+    echo "$rank. [$(weight_word "$w")] $title"
+    echo "   Strategy: $sname"
+    echo "   Where:    $where"
+    [[ $st == unsure ]] && echo "   First:    find out - you answered 'not sure'."
+    echo "   How:      $fix"
+    echo
+  done < <(fix_lines)
+  (( n == 0 )) && echo "Nothing to fix among the questions answered so far."
+  local todo; todo=$(evaluate | awk -F'|' '$5=="todo"' | grep -c . || true)
+  (( todo > 0 )) && echo "Still to answer: $todo question(s) - answer them in the panel for a complete picture."
+  return 0
+}
+
+cmd_save() { # [note]
+  install -d -m 700 "$E8_DIR"
+  local note; note=$(clean_text "${*:-}")
+  local sl levels="" mets="" n1=0 key imp name level met total gaps todo nn
+  sl=$(score_lines)
+  while IFS='|' read -r key imp name level met total gaps todo nn; do
+    [[ $level == "Maturity Level One" ]] && { n1=$((n1+1)); levels+="ML1,"; } || levels+="NY,"
+    mets+="$met/$total,"
+  done <<<"$sl"
+  local fixes; fixes=$(fix_lines | grep -c . || true)
+  [[ -f $E8_DIR/history.tsv ]] || printf 'date\tml1_count\tlevels(%s)\tmet_per_strategy\topen_fixes\tdevices\tnote\n' \
+      "$(strategies | cut -d'|' -f1 | paste -sd,)" >"$E8_DIR/history.tsv"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %H:%M')" "$n1" "${levels%,}" "${mets%,}" "$fixes" "$(devices | grep -c . || true)" "$note" >>"$E8_DIR/history.tsv"
+  logger -t secbox "Essential Eight assessment saved: $n1/8 at Maturity Level One, $fixes open fixes" 2>/dev/null || true
+  echo "Saved: $n1 of 8 strategies at Maturity Level One, $fixes open fix(es)."
+}
+cmd_history() {
+  [[ -s $E8_DIR/history.tsv ]] || { echo "No saved results yet. Save one after answering the questions."; return 0; }
+  local prev="" d n lv mt fx dv note change
+  printf '%-17s %-9s %-7s %-8s %-8s %s\n' "DATE" "LEVEL ONE" "CHANGE" "FIXES" "DEVICES" "NOTE"
+  while IFS=$'\t' read -r d n lv mt fx dv note; do
+    if [[ -z $prev ]]; then change="-"; else change=$(( n - prev )); (( change > 0 )) && change="+$change"; fi
+    printf '%-17s %-9s %-7s %-8s %-8s %s\n' "$d" "$n/8" "$change" "$fx" "$dv" "$note"
+    prev=$n
+  done < <(tail -n +2 "$E8_DIR/history.tsv")
+}
+
+# ----------------------------------------------------------------------------- printable report
+h() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' <<<"$1"; }
+
+report_text() {
+  local biz prep contact
+  biz=$(profile_get name); prep=$(profile_get preparer); contact=$(profile_get contact)
+  echo "ESSENTIAL EIGHT SELF-ASSESSMENT"
+  echo "Business:    ${biz:-(business name not set)}"
+  echo "Prepared by: ${prep:--}   Contact: ${contact:--}"
+  echo "Date:        $(date '+%-d %B %Y')"
+  echo "Standard:    $MODEL"
+  echo "Scope:       business-wide practices, $(devices | grep -c . || true) device(s), and the SecBox security gateway"
+  echo
+  cmd_score
+  echo
+  echo "DEVICES ASSESSED"
+  local d; for d in $(devices); do echo "  - $d ($(os_label "$(dev_os "$d")"))"; done
+  [[ -n $(devices) ]] || echo "  (none yet)"
+  echo
+  cmd_fixes
+  echo
+  echo "PROGRESS HISTORY"
+  cmd_history
+  echo
+  echo "About this report: a self-assessment against the ACSC Essential Eight Maturity Model at Maturity Level One,"
+  echo "based on answers given by the business plus automated checks of its SecBox gateway. It is not an audit or"
+  echo "certification. Guidance: https://www.cyber.gov.au/essential-eight"
+}
+
+report_html() {
+  local biz prep contact today ndev n1=0 sl fl hist
+  biz=$(profile_get name); prep=$(profile_get preparer); contact=$(profile_get contact)
+  today=$(date '+%-d %B %Y'); ndev=$(devices | grep -c . || true)
+  sl=$(score_lines); fl=$(fix_lines)
+  n1=$(awk -F'|' '$4=="Maturity Level One"' <<<"$sl" | grep -c . || true)
+  cat <<EOF
+<!doctype html>
+<html lang="en-AU"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Essential Eight self-assessment — $(h "${biz:-Business}") — $(h "$today")</title>
+<style>
+  @page { size: A4; margin: 16mm 14mm; }
+  :root { --ink:#1b2430; --muted:#5b6675; --line:#d9dee5; --ok:#17663a; --okbg:#e3f4ea; --ny:#8a4b00; --nybg:#fdf0dc; --crit:#9b1c1c; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.45 "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif; color: var(--ink); margin: 0 auto; max-width: 190mm; padding: 10mm 6mm; background:#fff; }
+  h1 { font-size: 20pt; margin: 0 0 2mm; letter-spacing: -0.01em; }
+  h2 { font-size: 13pt; margin: 9mm 0 3mm; padding-bottom: 1.5mm; border-bottom: 2px solid var(--ink); break-after: avoid; }
+  .sub { color: var(--muted); margin: 0 0 6mm; }
+  .meta { display: grid; grid-template-columns: 34mm 1fr; gap: 1mm 4mm; margin: 0 0 6mm; }
+  .meta dt { color: var(--muted); } .meta dd { margin: 0; font-weight: 600; }
+  .headline { display: flex; gap: 6mm; align-items: center; padding: 5mm 6mm; border: 1px solid var(--line); border-radius: 3mm; margin-bottom: 4mm; }
+  .big { font-size: 30pt; font-weight: 700; line-height: 1; }
+  table { width: 100%; border-collapse: collapse; margin: 2mm 0; }
+  th, td { text-align: left; vertical-align: top; padding: 2mm 2.5mm; border-bottom: 1px solid var(--line); }
+  th { font-size: 9pt; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  tr { break-inside: avoid; }
+  .badge { display: inline-block; padding: .6mm 2.4mm; border-radius: 10mm; font-weight: 700; font-size: 9pt; white-space: nowrap; }
+  .ml1 { background: var(--okbg); color: var(--ok); } .ny { background: var(--nybg); color: var(--ny); }
+  .w3 { color: var(--crit); font-weight: 700; } .w2 { color: var(--ny); font-weight: 700; } .w1 { color: var(--muted); font-weight: 700; }
+  .small { font-size: 9pt; color: var(--muted); }
+  ol.fixes { padding-left: 6mm; } ol.fixes li { margin: 0 0 3mm; break-inside: avoid; }
+  .fixhead { font-weight: 700; } .how { margin-top: .8mm; }
+  footer { margin-top: 10mm; padding-top: 3mm; border-top: 1px solid var(--line); font-size: 8.5pt; color: var(--muted); }
+  @media print { body { padding: 0; } a { color: inherit; text-decoration: none; } }
+</style></head><body>
+<h1>Essential Eight self-assessment</h1>
+<p class="sub">$(h "$MODEL")</p>
+<dl class="meta">
+  <dt>Business</dt><dd>$(h "${biz:-(business name not set)}")</dd>
+  <dt>Date</dt><dd>$(h "$today")</dd>
+  <dt>Prepared by</dt><dd>$(h "${prep:--}")</dd>
+  <dt>Contact</dt><dd>$(h "${contact:--}")</dd>
+  <dt>Scope</dt><dd>Business-wide practices, $ndev device(s), and the SecBox security gateway</dd>
+</dl>
+<div class="headline"><div class="big">$n1<span class="small"> / 8</span></div>
+<div><strong>strategies at Maturity Level One</strong><br><span class="small">Maturity Level One is the realistic target for most small businesses. Open items: $(grep -c . <<<"$fl" || true) fix(es), listed below in order of importance.</span></div></div>
+
+<h2>Maturity by strategy</h2>
+<table><thead><tr><th>Strategy</th><th>Maturity</th><th>Requirements met</th><th>Status</th></tr></thead><tbody>
+EOF
+  local key imp name level met total gaps todo note cls
+  while IFS='|' read -r key imp name level met total gaps todo note; do
+    cls=ny; [[ $level == "Maturity Level One" ]] && cls=ml1
+    printf '<tr><td><strong>%s</strong><br><span class="small">%s</span></td><td><span class="badge %s">%s</span></td><td>%s of %s</td><td>%s</td></tr>\n' \
+      "$(h "$name")" "$(h "$(strat_field "$key" 4)")" "$cls" "$(h "$level")" "$met" "$total" "$(h "$note")"
+  done <<<"$sl"
+  echo '</tbody></table>'
+
+  echo '<h2>Fix list — most important first</h2>'
+  if [[ -z $fl ]]; then echo '<p>No gaps among the questions answered.</p>'
+  else
+    echo '<ol class="fixes">'
+    local rank w sname title where fix st
+    while IFS='|' read -r rank w sname title where fix st; do
+      printf '<li><div class="fixhead"><span class="w%s">%s</span> — %s</div><div class="small">%s · Where: %s%s</div><div class="how">%s</div></li>\n' \
+        "$w" "$(weight_word "$w")" "$(h "$title")" "$(h "$sname")" "$(h "$where")" \
+        "$([[ $st == unsure ]] && echo ' · <em>answered “not sure” — confirm first</em>')" "$(h "$fix")"
+    done <<<"$fl"
+    echo '</ol>'
+  fi
+  local todo; todo=$(evaluate | awk -F'|' '$5=="todo"' | grep -c . || true)
+  (( todo > 0 )) && echo "<p class=\"small\">$todo question(s) have not been answered yet; strategies with unanswered questions are shown as “Not yet”.</p>"
+
+  echo '<h2>Devices assessed</h2>'
+  if [[ -z $(devices) ]]; then echo '<p>None yet.</p>'
+  else
+    echo '<table><thead><tr><th>Device</th><th>Type</th><th>Requirements met</th><th>Last updated</th></tr></thead><tbody>'
+    local d dos qn qm upd
+    for d in $(devices); do
+      dos=$(dev_os "$d"); qn=0; qm=0
+      while IFS='|' read -r _ _ _ _ id _; do
+        qn=$((qn+1)); [[ $(get_ans "device:$d" "$id") =~ ^(yes|na)$ ]] && qm=$((qm+1))
+      done < <(questions device "$dos")
+      upd=$(get_ans "device:$d" _updated)
+      printf '<tr><td>%s</td><td>%s</td><td>%s of %s</td><td>%s</td></tr>\n' "$(h "$d")" "$(h "$(os_label "$dos")")" "$qm" "$qn" "$(h "${upd:--}")"
+    done
+    echo '</tbody></table>'
+  fi
+
+  echo '<h2>Progress over time</h2>'
+  if [[ ! -s $E8_DIR/history.tsv ]]; then echo '<p>No saved results yet.</p>'
+  else
+    echo '<table><thead><tr><th>Date</th><th>At Level One</th><th>Change</th><th>Open fixes</th><th>Devices</th><th>Note</th></tr></thead><tbody>'
+    local prev="" dd n lv mt fx dv nt ch
+    while IFS=$'\t' read -r dd n lv mt fx dv nt; do
+      if [[ -z $prev ]]; then ch="—"; else ch=$(( n - prev )); (( ch > 0 )) && ch="+$ch"; fi
+      printf '<tr><td>%s</td><td>%s / 8</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n' "$(h "$dd")" "$n" "$ch" "$fx" "$dv" "$(h "$nt")"
+      prev=$n
+    done < <(tail -n +2 "$E8_DIR/history.tsv")
+    echo '</tbody></table>'
+  fi
+  cat <<EOF
+<footer>
+<p><strong>About this report.</strong> This is a self-assessment against the Australian Cyber Security Centre's Essential Eight Maturity Model at Maturity Level One. It combines answers provided by the business with automated checks of the business's SecBox security gateway on $(h "$today"). It is not an independent audit or certification. A strategy is shown at Maturity Level One only when every applicable Level One requirement assessed here is met; “Not yet” means at least one requirement is unmet or unanswered.</p>
+<p>ACSC guidance: cyber.gov.au/essential-eight · Generated by SecBox $(h "$(grep -m1 '^SECBOX_VERSION=' "$ENV_FILE" 2>/dev/null | cut -d'"' -f2)") on $(h "$(hostname -s)").</p>
+</footer>
+</body></html>
+EOF
+}
+
+cmd_report() { # [--html|--text] [--out FILE] | --export
+  local fmt=text out="" admin
+  while (( $# )); do
+    case $1 in --html) fmt=html;; --text) fmt=text;; --out) out=${2:-}; shift;; --export) fmt=export;; esac; shift
+  done
+  if [[ $fmt == export ]]; then
+    admin=$(grep -m1 '^ADMIN_USER=' "$ENV_FILE" 2>/dev/null | cut -d'"' -f2); admin=${admin:-secadmin}
+    local base; base="/home/$admin/essential-eight-report-$(date +%F)"
+    report_html >"$base.html"; report_text >"$base.txt"
+    chown "$admin:$admin" "$base.html" "$base.txt"; chmod 600 "$base.html" "$base.txt"
+    local ep; ep=$(grep -m1 '^SERVER_ENDPOINT=' "$ENV_FILE" 2>/dev/null | cut -d'"' -f2)
+    echo "Report saved:"
+    echo "  $base.html   (open in any web browser, then Print > Save as PDF)"
+    echo "  $base.txt    (plain text)"
+    echo
+    echo "Download to your computer:"
+    echo "  scp $admin@${ep:-SERVER_IP}:$(basename "$base").html ."
+    return 0
+  fi
+  if [[ -n $out ]]; then
+    if [[ $fmt == html ]]; then report_html >"$out"; else report_text >"$out"; fi
+    echo "written: $out"
+  else
+    if [[ $fmt == html ]]; then report_html; else report_text; fi
+  fi
+}
+
+cmd_help() { cat <<'EOF'
+secbox e8-assess — Essential Eight self-assessment (easiest via: sudo secbox panel)
+
+  score                         Maturity per strategy (Not yet / Maturity Level One)
+  fixes                         Fix list, most important first
+  save "note"                   Save today's result to the progress history
+  history                       Progress over time
+  report [--html|--text] [--out FILE]   Printable report;  report --export  -> admin's home folder
+  profile [name|preparer|contact] [value]   Business details shown on the report
+  device add <name> <windows|macos|linux|ios|android> | remove <name> | list
+  questions business | device <os>        The question bank
+  answer business <id> <yes|no|unsure|na|clear>
+  answer device:<name> <id> <yes|no|unsure|na|clear>
+  answers business | device:<name>
+EOF
+}
+
+main() {
+  need_root "$@"
+  install -d -m 700 "$E8_DIR" "$E8_DIR/devices"
+  local c=${1:-help}; shift || true
+  case $c in
+    score)     cmd_score ;;
+    score-raw) score_lines ;;
+    fixes)     cmd_fixes ;;
+    fixes-raw) fix_lines ;;
+    evaluate)  evaluate ;;
+    save)      cmd_save "$@" ;;
+    history)   cmd_history ;;
+    report)    cmd_report "$@" ;;
+    strategies) strategies ;;
+    questions) questions "${1:-business}" "${2:-}" ;;
+    answer)    [[ $# -eq 3 ]] || die "usage: answer <business|device:NAME> <id> <yes|no|unsure|na|clear>"
+               questions_all | cut -d'|' -f5 | grep -qx "$2" || die "unknown question id: $2"
+               [[ $1 == device:* ]] && { [[ -f $E8_DIR/devices/${1#device:}.os ]] || die "add the device first: device add ${1#device:} <os>"; }
+               set_ans "$1" "$2" "$3" ;;
+    answers)   cat "$(ans_file "${1:-business}")" 2>/dev/null || true ;;
+    device)
+      case ${1:-list} in
+        add)    valid_dev "${2:-}"; valid_os "${3:-}"; echo "$3" >"$E8_DIR/devices/$2.os"; echo "device $2 ($(os_label "$3")) added to the assessment" ;;
+        remove) valid_dev "${2:-}"; rm -f "$E8_DIR/devices/$2.os" "$E8_DIR/devices/$2.ans"; echo "device $2 removed from the assessment" ;;
+        list)   local d; for d in $(devices); do echo "$d $(dev_os "$d")"; done ;;
+        *)      die "usage: device add <name> <os> | remove <name> | list" ;;
+      esac ;;
+    profile)
+      if [[ -z ${1:-} ]]; then printf 'name=%s\npreparer=%s\ncontact=%s\n' "$(profile_get name)" "$(profile_get preparer)" "$(profile_get contact)"
+      else
+        [[ $1 =~ ^(name|preparer|contact)$ ]] || die "profile keys: name, preparer, contact"
+        local tmp; tmp=$(mktemp); grep -v "^$1=" "$E8_DIR/profile" >"$tmp" 2>/dev/null || true
+        echo "$1=$(clean_text "${*:2}")" >>"$tmp"; mv "$tmp" "$E8_DIR/profile"; chmod 600 "$E8_DIR/profile"
+      fi ;;
+    help|-h|--help) cmd_help ;;
+    *) die "unknown command '$c' (see: secbox e8-assess help)" ;;
+  esac
+}
+main "$@"
+SECBOX_E8_EOF
+chmod 750 /usr/local/sbin/secbox-e8
 install -d -m 700 /var/lib/secbox/devices
 
 [[ -n $NTFY_TOPIC ]] || NTFY_TOPIC="secbox-$(openssl rand -hex 12)"
@@ -2307,6 +3414,9 @@ DOH_BLOCK="$DOH_BLOCK"
 UPLOAD_ALERT_MB="$UPLOAD_ALERT_MB"
 AUTO_QUARANTINE="$AUTO_QUARANTINE"
 DNS_LOGGING="$DNS_LOGGING"
+MODULE_LOCK="$MODULE_LOCK"
+SMTP_BLOCK="$SMTP_BLOCK"
+SSH_MFA="$SSH_MFA"
 QUARANTINE="$QUARANTINE"
 EOF
 chmod 600 /etc/secbox/secbox.env
@@ -2525,9 +3635,9 @@ Port ${SSH_PORT}
 PermitRootLogin no
 AllowUsers ${ADMIN_USER}
 PubkeyAuthentication yes
-AuthenticationMethods publickey
+AuthenticationMethods $([[ $SSH_MFA == yes ]] && echo publickey,keyboard-interactive || echo publickey)
 PasswordAuthentication no
-KbdInteractiveAuthentication no
+KbdInteractiveAuthentication $([[ $SSH_MFA == yes ]] && echo yes || echo no)
 PermitEmptyPasswords no
 UsePAM yes
 MaxAuthTries 3
@@ -2545,6 +3655,9 @@ PermitUserEnvironment no
 GatewayPorts no
 Compression no
 TCPKeepAlive no
+DisableForwarding yes
+RequiredRSASize 3072
+PermitUserRC no
 LogLevel VERBOSE
 Banner /etc/issue.net
 HostKey /etc/ssh/ssh_host_ed25519_key
@@ -2569,6 +3682,7 @@ fi
 cat >/usr/local/sbin/secbox-login-alert <<'EOF'
 #!/bin/sh
 [ "${PAM_TYPE:-}" = "open_session" ] || exit 0
+case "${PAM_USER:-}" in *[!a-z0-9_-]*|"") ;; *) mkdir -p /var/lib/secbox/lastlogin && date +%s >"/var/lib/secbox/lastlogin/$PAM_USER" ;; esac
 /usr/local/sbin/secbox notify "SSH login on $(hostname -s)" high "warning,key" \
   "User ${PAM_USER:-?} logged in from ${PAM_RHOST:-local} at $(date -u '+%F %T UTC'). Not you? Run: sudo secbox ssh-vpn-only on, and check the Vultr console." \
   >/dev/null 2>&1 &
@@ -2577,6 +3691,9 @@ EOF
 chmod 750 /usr/local/sbin/secbox-login-alert
 grep -q secbox-login-alert /etc/pam.d/sshd || \
   echo "session optional pam_exec.so quiet /usr/local/sbin/secbox-login-alert" >>/etc/pam.d/sshd
+# ...and console logins (e.g. someone using the Vultr web console)
+[[ -f /etc/pam.d/login ]] && { grep -q secbox-login-alert /etc/pam.d/login || \
+  echo "session optional pam_exec.so quiet /usr/local/sbin/secbox-login-alert" >>/etc/pam.d/login; }
 
 install -d -m 755 /run/sshd
 sshd -t || die "SSH config test failed — not restarting SSH"
@@ -2645,6 +3762,10 @@ cat >/etc/audit/rules.d/zz-secbox.rules <<'EOF'
 -a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k kernel_modules
 -a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k root_commands
 -a always,exit -F arch=b64 -S sethostname,setdomainname -k system_identity
+## Essential Eight (application control): record blocked and user-run executions
+-a always,exit -F arch=b64 -S execve,execveat -F exit=-EACCES -k exec_blocked
+-a always,exit -F arch=b64 -S execve,execveat -F exit=-EPERM -k exec_blocked
+-a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -k user_exec
 ## make the rules immutable until reboot (an intruder cannot switch auditing off)
 -e 2
 EOF
@@ -2653,7 +3774,7 @@ systemctl enable auditd >/dev/null 2>&1
 augenrules --load >/dev/null 2>&1 || echo "(audit rules already locked; they apply after the next reboot)"
 
 install -d /etc/systemd/journald.conf.d
-printf '[Journal]\nStorage=persistent\nSystemMaxUse=1G\nCompress=yes\nForwardToSyslog=yes\n' >/etc/systemd/journald.conf.d/secbox.conf
+printf '[Journal]\nStorage=persistent\nSystemMaxUse=1G\nCompress=yes\nForwardToSyslog=yes\n# one sealed system journal (per-user files hit a systemd FSS verification bug; logs readable by root/adm only)\nSplitMode=none\n' >/etc/systemd/journald.conf.d/secbox.conf
 systemctl restart systemd-journald
 
 systemctl enable --now apparmor >/dev/null 2>&1 || true
@@ -2780,6 +3901,142 @@ echo
 EOF
 chmod 755 /etc/update-motd.d/99-secbox
 
+# ----------------------------------------------------------------------------- 12b. self-protection & extra hardening
+step "Self-protection and extra hardening"
+
+# The server's own lookups go through SecBox's encrypted, DNSSEC-validating, filtering resolver
+# (Vultr's resolvers stay only as an outage fallback; blocked domains stay blocked).
+if [[ -n $(dig +short +time=3 +tries=1 @127.0.0.1 archive.ubuntu.com A || true) ]] && [[ ! -L /etc/resolv.conf ]]; then
+  [[ -f /etc/resolv.conf.secbox-orig ]] || cp -p /etc/resolv.conf /etc/resolv.conf.secbox-orig
+  FALLBACK_DNS=$(awk '/^nameserver [0-9.]+$/ && $2 != "127.0.0.1" {print $2; exit}' /etc/resolv.conf.secbox-orig)
+  { echo "# SecBox: this server resolves through its own filtered resolver (unbound, DNS-over-TLS + DNSSEC)."
+    echo "# Original: /etc/resolv.conf.secbox-orig"
+    echo "nameserver 127.0.0.1"
+    [[ -n $FALLBACK_DNS ]] && echo "nameserver $FALLBACK_DNS"
+    echo "options timeout:2 attempts:2 edns0 trust-ad"; } >/etc/resolv.conf.secbox
+  mv /etc/resolv.conf.secbox /etc/resolv.conf; chmod 644 /etc/resolv.conf
+  echo "Server DNS now uses SecBox's filtered resolver (fallback: ${FALLBACK_DNS:-none})"
+fi
+
+# Kernel modules this gateway never needs: rare network protocols with a history of
+# exploitable bugs, removable storage, and uncommon filesystems.
+cat >/etc/modprobe.d/secbox-hardening.conf <<'EOF'
+# SecBox: block unused, historically vulnerable kernel modules
+install dccp /bin/false
+install sctp /bin/false
+install rds /bin/false
+install tipc /bin/false
+install n-hdlc /bin/false
+install ax25 /bin/false
+install netrom /bin/false
+install x25 /bin/false
+install rose /bin/false
+install decnet /bin/false
+install econet /bin/false
+install af_802154 /bin/false
+install ipx /bin/false
+install appletalk /bin/false
+install psnap /bin/false
+install p8023 /bin/false
+install p8022 /bin/false
+install can /bin/false
+install atm /bin/false
+install usb-storage /bin/false
+install firewire-core /bin/false
+install thunderbolt /bin/false
+install cramfs /bin/false
+install freevxfs /bin/false
+install jffs2 /bin/false
+install hfs /bin/false
+install hfsplus /bin/false
+install udf /bin/false
+EOF
+chmod 644 /etc/modprobe.d/secbox-hardening.conf
+
+# /dev/shm: no executables, setuid or device files (common malware staging area)
+if ! grep -qE '^[^#]+[[:space:]]/dev/shm[[:space:]]' /etc/fstab; then
+  echo "tmpfs /dev/shm tmpfs defaults,nosuid,nodev,noexec 0 0" >>/etc/fstab
+fi
+mount -o remount,nosuid,nodev,noexec /dev/shm 2>/dev/null || true
+
+# Essential Eight - application control: nothing may execute from the places users and
+# malware can write to. Package installs briefly lift it (some maintainer scripts need it).
+for m in /tmp /var/tmp /home; do
+  grep -qE "^[^#]*[[:space:]]$m[[:space:]]+none[[:space:]]+bind" /etc/fstab || echo "$m $m none bind,nosuid,nodev,noexec 0 0" >>/etc/fstab
+  if ! findmnt -no OPTIONS "$m" | grep -q noexec; then
+    findmnt -n "$m" >/dev/null 2>&1 || mount --bind "$m" "$m"
+    mount -o remount,bind,nosuid,nodev,noexec "$m" 2>/dev/null || echo "NOTE: $m becomes noexec after the next reboot"
+  fi
+done
+cat >/etc/apt/apt.conf.d/50secbox-noexec <<'EOF'
+// SecBox (Essential Eight application control): /tmp and /var/tmp are noexec; allow exec only while dpkg runs
+DPkg::Pre-Invoke  { "for m in /tmp /var/tmp; do mount -o remount,bind,exec $m 2>/dev/null || true; done"; };
+DPkg::Post-Invoke { "for m in /tmp /var/tmp; do mount -o remount,bind,nosuid,nodev,noexec $m 2>/dev/null || true; done"; };
+EOF
+
+# Essential Eight - restrict administrative privileges: only admins may use su
+if [[ -f /etc/pam.d/su ]] && ! grep -qE '^auth[[:space:]]+required[[:space:]]+pam_wheel.so' /etc/pam.d/su; then
+  sed -i '0,/^auth[[:space:]]\+sufficient[[:space:]]\+pam_rootok.so/s//&\nauth       required   pam_wheel.so use_uid group=sudo/' /etc/pam.d/su
+fi
+install -d -m 700 /var/lib/secbox/lastlogin
+
+# Only root may schedule jobs (cron/at are classic persistence mechanisms)
+echo root >/etc/cron.allow; chmod 600 /etc/cron.allow
+echo root >/etc/at.allow;   chmod 600 /etc/at.allow
+
+# Stricter default permissions for new files of human users
+sed -i 's/^UMASK[[:space:]].*/UMASK\t\t027/' /etc/login.defs
+
+# Compilers usable by root only (attackers like to build exploits on the target)
+for b in gcc cc c++ g++ as; do
+  rb=$(readlink -f "/usr/bin/$b" 2>/dev/null) || continue
+  [[ -f $rb ]] || continue
+  dpkg-statoverride --list "$rb" >/dev/null 2>&1 || dpkg-statoverride --update --add root root 0750 "$rb" 2>/dev/null || true
+done
+
+# Unused default cloud logins (Vultr "linuxuser", Ubuntu "ubuntu"): no sudo, no login
+if [[ $LOCK_CLOUD_USERS == yes ]]; then
+  for u in linuxuser ubuntu; do
+    [[ $u == "$ADMIN_USER" ]] && continue
+    id "$u" >/dev/null 2>&1 || continue
+    [[ -s /home/$u/.ssh/authorized_keys ]] && { echo "NOTE: '$u' has SSH keys; leaving it enabled"; continue; }
+    for g in sudo adm lxd; do gpasswd -d "$u" "$g" >/dev/null 2>&1 || true; done
+    usermod -L -e 1 -s /usr/sbin/nologin "$u" && echo "Disabled unused default login '$u' (undo: usermod -U -e '' -s /bin/bash $u)"
+  done
+fi
+
+# Tamper-evident logs: Forward Secure Sealing. Past log entries cannot be altered without
+# detection, even by someone who later gains root. The daily report verifies the seal.
+JOURNAL_VERIFY_KEY=""
+if [[ -s /etc/secbox/journal-verify.key ]]; then
+  JOURNAL_VERIFY_KEY=$(cat /etc/secbox/journal-verify.key)
+elif JOURNAL_VERIFY_KEY=$(journalctl --setup-keys --interval=15min 2>/dev/null) && [[ -n $JOURNAL_VERIFY_KEY ]]; then
+  printf '%s' "$JOURNAL_VERIFY_KEY" >/etc/secbox/journal-verify.key; chmod 400 /etc/secbox/journal-verify.key
+  systemctl restart systemd-journald
+  journalctl --rotate >/dev/null 2>&1 || true
+else
+  echo "WARNING: could not set up journal sealing"; JOURNAL_VERIFY_KEY=""
+fi
+
+# Lock kernel module loading once boot has finished (a root attacker cannot load a rootkit module).
+cat >/etc/systemd/system/secbox-modlock.service <<'EOF'
+[Unit]
+Description=SecBox: lock kernel module loading after boot (rootkit protection)
+After=network-online.target wg-quick@wg0.service nftables.service unbound.service fail2ban.service secbox-ips.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/secbox modlock
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable secbox-modlock.service >/dev/null 2>&1
+[[ $MODULE_LOCK == yes ]] && echo "Kernel module loading will be locked after each boot (undo: sudo secbox set MODULE_LOCK no)"
+
 # ----------------------------------------------------------------------------- 13. devices
 if [[ -n $FIRST_DEVICES ]]; then
   step "Creating device profiles: $FIRST_DEVICES"
@@ -2826,6 +4083,8 @@ OLD_PASS_LINE=""
     if [[ -n $OLD_PASS_LINE ]]; then echo "$OLD_PASS_LINE"; else echo "  sudo password : unchanged (existing user)"; fi
   fi
   echo "  backup passphrase            : $BACKUP_PASS"
+  [[ -n $JOURNAL_VERIFY_KEY ]] && echo "  log-seal verification key    : $JOURNAL_VERIFY_KEY" && \
+    echo "      (proves logs were not edited: journalctl --verify --verify-key=<key>)"
   echo "      (needed to restore encrypted backups if this server is lost)"
   echo
   echo "PHONE ALERTS"
@@ -2852,6 +4111,9 @@ OLD_PASS_LINE=""
   echo "  sudo secbox ssh-vpn-only on"
 } >"$CRED"
 chown "$ADMIN_USER:$ADMIN_USER" "$CRED"; chmod 600 "$CRED"
+
+step "Sealing the trusted state (tamper detection baseline)"
+/usr/local/sbin/secbox seal || echo "WARNING: could not create the tamper seal (run: sudo secbox seal)"
 
 trap - ERR
 step "DONE"
