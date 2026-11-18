@@ -13,6 +13,21 @@ harness_rule() { nft list chain inet secbox input | grep -q secbox-test-harness 
   nft insert rule inet secbox input iifname '{ "vtestah", "vtestbh" }' udp dport "$WG_PORT" accept comment '"secbox-test-harness"'; }
 wait_tunnel() { for i in $(seq 10); do $1 ping -c1 -W1 "${WG_NET4_PREFIX}.1" >/dev/null 2>&1 && return 0; done; return 1; }
 https_ok() { $1 curl -sS -o /dev/null --max-time 8 "$2"; }
+# SSH logins as the admin. Uses the admin key on this server; when SSH MFA is on, a fresh
+# authenticator code is computed from the admin's TOTP secret (codes are single-use, so
+# each login waits for a new 30-second window).
+KEY=${SECBOX_TEST_KEY:-/root/secbox-key/id_ed25519}
+have_key() { [[ -r $KEY ]]; }
+mfa_is_on() { sshd -T 2>/dev/null | grep -qix 'authenticationmethods publickey,keyboard-interactive'; }
+totp_now() { sleep $(( 31 - $(date +%s) % 30 )); oathtool --totp -b "$(head -1 "/home/$ADMIN_USER/.google_authenticator")"; }
+ssh_admin() {
+  if mfa_is_on; then
+    sshpass -P 'Verification code' -p "$(totp_now)" ssh -o StrictHostKeyChecking=no \
+      -o PreferredAuthentications=publickey,keyboard-interactive -i "$KEY" "$ADMIN_USER@127.0.0.1" "$@"
+  else
+    ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i "$KEY" "$ADMIN_USER@127.0.0.1" "$@"
+  fi
+}
 
 echo "== 1. Tunnel and internet (confidentiality: everything goes through the encrypted VPN)"
 t  "testa reaches SecBox through the tunnel"           wait_tunnel "$A"
@@ -94,12 +109,13 @@ t  "device list shows handshake for testa"             sh -c "secbox list | grep
 echo "== 9. SSH hardening (tested on loopback, which fail2ban ignores; the daemon config is identical)"
 pw=$(ssh -o BatchMode=yes -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o StrictHostKeyChecking=no secadmin@127.0.0.1 true 2>&1 || true)
 [[ $pw == *"Permission denied (publickey)"* ]] && ok "password logins refused (publickey only)" || bad "password refused" "$pw"
-rt=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 root@127.0.0.1 true 2>&1 || true)
+rt=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i "$KEY" root@127.0.0.1 true 2>&1 || true)
 [[ $rt == *"Permission denied"* ]] && ok "root login refused even with a valid key" || bad "root refused" "$rt"
-tn "weak cipher (aes128-cbc) refused"                  ssh -o BatchMode=yes -o StrictHostKeyChecking=no -c aes128-cbc -i /root/secbox-key/id_ed25519 secadmin@127.0.0.1 true
-tn "weak key exchange (diffie-hellman-group14-sha1) refused" ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o KexAlgorithms=diffie-hellman-group14-sha1 -i /root/secbox-key/id_ed25519 secadmin@127.0.0.1 true
-t  "secadmin key login works"                          ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 secadmin@127.0.0.1 true
-t  "post-quantum SSH key exchange negotiated"          sh -c "ssh -v -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 secadmin@127.0.0.1 true 2>&1 | grep -E 'kex: algorithm: (sntrup761|mlkem)'"
+tn "weak cipher (aes128-cbc) refused"                  ssh -o BatchMode=yes -o StrictHostKeyChecking=no -c aes128-cbc -i "$KEY" secadmin@127.0.0.1 true
+tn "weak key exchange (diffie-hellman-group14-sha1) refused" ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o KexAlgorithms=diffie-hellman-group14-sha1 -i "$KEY" secadmin@127.0.0.1 true
+if have_key; then t "admin key login works$(mfa_is_on && echo ' (with MFA code)')" ssh_admin true
+else echo "  [info] admin login test skipped: no admin key at $KEY (set SECBOX_TEST_KEY)"; fi
+t  "post-quantum SSH key exchange negotiated"          sh -c "ssh -v -o BatchMode=yes -o StrictHostKeyChecking=no -i "$KEY" secadmin@127.0.0.1 true 2>&1 | grep -E 'kex: algorithm: (sntrup761|mlkem)'"
 t  "fail2ban bans brute force: real attackers already banned"  sh -c "fail2ban-client status sshd | grep -E 'Total banned:\s+[1-9]'"
 t  "fail2ban sshd + recidive jails active"             sh -c "fail2ban-client status sshd >/dev/null && fail2ban-client status recidive >/dev/null"
 
@@ -206,8 +222,10 @@ done
 t  "E8 app control: package installs still work (apt lifts noexec only during dpkg)" sh -c "DEBIAN_FRONTEND=noninteractive apt-get -y -q install --reinstall jq >/dev/null 2>&1"
 t  "E8 app control: noexec restored after the install" sh -c "findmnt -no OPTIONS /tmp | grep -q noexec && findmnt -no OPTIONS /var/tmp | grep -q noexec"
 t  "E8 admin privileges: su limited to admins (pam_wheel)" grep -qE '^auth[[:space:]]+required[[:space:]]+pam_wheel.so' /etc/pam.d/su
-ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 "$ADMIN_USER@127.0.0.1" true >/dev/null 2>&1
-t  "E8 admin privileges: admin logins recorded (inactive-account check)" sh -c "[ \$(( \$(date +%s) - \$(cat /var/lib/secbox/lastlogin/$ADMIN_USER) )) -lt 120 ]"
+if have_key; then
+  ssh_admin true >/dev/null 2>&1
+  t  "E8 admin privileges: admin logins recorded (inactive-account check)" sh -c "[ \$(( \$(date +%s) - \$(cat /var/lib/secbox/lastlogin/$ADMIN_USER) )) -lt 120 ]"
+fi
 t  "E8 backups: newest backup really restores (restore test)" secbox backup-test
 t  "E8 report runs"                                    sh -c "secbox e8 >/dev/null; test -s /var/lib/secbox/e8-last.txt"
 if auditctl -l | grep -q exec_blocked; then
@@ -216,20 +234,23 @@ if auditctl -l | grep -q exec_blocked; then
 else
   echo "  [info] execution-blocking audit rules load at next reboot (audit rules are immutable until then)"
 fi
-if command -v oathtool >/dev/null && command -v sshpass >/dev/null; then
+if command -v oathtool >/dev/null && command -v sshpass >/dev/null && have_key; then
   gf="/home/$ADMIN_USER/.google_authenticator"; had_secret=no; [[ -s $gf ]] && had_secret=yes
+  was_on=no; mfa_is_on && was_on=yes
   secbox mfa enable >/dev/null 2>&1
   t  "E8 MFA: SSH now requires key + code"              sh -c "sshd -T | grep -qix 'authenticationmethods publickey,keyboard-interactive'"
-  sec=$(head -1 "$gf")
-  sleep $(( 31 - $(date +%s) % 30 ))   # fresh 30-second window
-  code=$(oathtool --totp -b "$sec")
-  t  "E8 MFA: login with key + correct authenticator code works" sshpass -P 'Verification code' -p "$code" ssh -o StrictHostKeyChecking=no -o PreferredAuthentications=publickey,keyboard-interactive -i /root/secbox-key/id_ed25519 "$ADMIN_USER@127.0.0.1" true
-  tn "E8 MFA: login with key + WRONG code refused"     sshpass -P 'Verification code' -p 000000 ssh -o StrictHostKeyChecking=no -o PreferredAuthentications=publickey,keyboard-interactive -i /root/secbox-key/id_ed25519 "$ADMIN_USER@127.0.0.1" true
-  tn "E8 MFA: key alone no longer enough"              ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 "$ADMIN_USER@127.0.0.1" true
+  code=$(totp_now)
+  t  "E8 MFA: login with key + correct authenticator code works" sshpass -P 'Verification code' -p "$code" ssh -o StrictHostKeyChecking=no -o PreferredAuthentications=publickey,keyboard-interactive -i "$KEY" "$ADMIN_USER@127.0.0.1" true
+  tn "E8 MFA: login with key + WRONG code refused"     sshpass -P 'Verification code' -p 000000 ssh -o StrictHostKeyChecking=no -o PreferredAuthentications=publickey,keyboard-interactive -i "$KEY" "$ADMIN_USER@127.0.0.1" true
+  tn "E8 MFA: key alone no longer enough"              ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i "$KEY" "$ADMIN_USER@127.0.0.1" true
   t  "E8 MFA: auto-revert safety timer armed"          systemctl is-active --quiet secbox-mfa-revert.timer
   secbox mfa disable >/dev/null 2>&1
   [[ $had_secret == no ]] && rm -f "$gf"
-  t  "E8 MFA: disabling restores key-only login"       ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 "$ADMIN_USER@127.0.0.1" true
+  t  "E8 MFA: disabling restores key-only login"       ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i "$KEY" "$ADMIN_USER@127.0.0.1" true
+  if [[ $was_on == yes ]]; then   # it was on before the test: switch it back on, permanently
+    secbox mfa enable >/dev/null 2>&1; secbox mfa confirm >/dev/null 2>&1
+    t  "E8 MFA: restored to ON (as before the test)"   mfa_is_on
+  fi
   t  "tamper seal clean after MFA on/off (secbox re-seals its own changes)" sh -c "secbox tamper-check >/dev/null"
 else
   echo "  [info] MFA login test skipped (needs test tools: apt install oathtool sshpass)"

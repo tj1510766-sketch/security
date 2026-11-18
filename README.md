@@ -731,7 +731,7 @@ It creates two **simulated devices**: network namespaces running real WireGuard 
 - **Essential Eight:** app control, apt still working, `su` restriction, last-login tracking, backup restore test, a **real MFA login** with a live authenticator code (wrong code refused, key alone refused), auto-revert
 - **Control panel:** the Essential Eight screens driven with scripted key presses (`tests/panel-e8-test.sh`)
 
-Test devices are named `testa`/`testb` and removed at the end. The test briefly toggles quarantine, VPN-only SSH and MFA, and restores them. The MFA test needs `apt install oathtool sshpass`.
+Test devices are named `testa`/`testb` and removed at the end. The test briefly toggles quarantine, VPN-only SSH and MFA, and restores them. The MFA test needs `apt install oathtool sshpass`. SSH login tests use the admin key at `/root/secbox-key/id_ed25519` (override with `SECBOX_TEST_KEY=/path`). When SSH MFA is on, they answer the code prompt automatically from the admin's authenticator secret. If no key is present, they are skipped with a note.
 
 ---
 
