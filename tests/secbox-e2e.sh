@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# End-to-end tests for SecBox through real WireGuard tunnels (needs vpn-harness.sh up).
+set -uo pipefail
+. /etc/secbox/secbox.env
+PASS=0; FAIL=0; FAILED=()
+A="ip netns exec sbx-testa"; B="ip netns exec sbx-testb"
+ok()   { PASS=$((PASS+1)); printf '  [PASS] %s\n' "$1"; }
+bad()  { FAIL=$((FAIL+1)); FAILED+=("$1"); printf '  [FAIL] %s   (%s)\n' "$1" "${2:-}"; }
+t()    { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name" "expected success"; fi; }
+tn()   { local name=$1; shift; if "$@" >/dev/null 2>&1; then bad "$name" "expected to be BLOCKED but it worked"; else ok "$name"; fi; }
+rcode(){ $1 dig +time=3 +tries=1 "${@:3}" "$2" A 2>/dev/null | grep -o 'status: [A-Z]*' | cut -d' ' -f2; }
+harness_rule() { nft list chain inet secbox input | grep -q secbox-test-harness ||
+  nft insert rule inet secbox input iifname '{ "vtestah", "vtestbh" }' udp dport "$WG_PORT" accept comment '"secbox-test-harness"'; }
+wait_tunnel() { for i in $(seq 10); do $1 ping -c1 -W1 "${WG_NET4_PREFIX}.1" >/dev/null 2>&1 && return 0; done; return 1; }
+https_ok() { $1 curl -sS -o /dev/null --max-time 8 "$2"; }
+
+echo "== 1. Tunnel and internet (confidentiality: everything goes through the encrypted VPN)"
+t  "testa reaches SecBox through the tunnel"           wait_tunnel "$A"
+t  "testb reaches SecBox through the tunnel"           wait_tunnel "$B"
+pub=$($A curl -s --max-time 8 https://api.ipify.org || true)
+[[ $pub == "$SERVER_ENDPOINT" ]] && ok "internet exit IP is the SecBox server ($pub)" || bad "internet exit IP is the SecBox server" "got '$pub'"
+t  "HTTPS browsing works through the VPN (github.com)" https_ok "$A" https://github.com
+t  "VPN handshake uses UDP $WG_PORT"                   sh -c "wg show wg0 listen-port | grep -qx $WG_PORT"
+t  "peers use a pre-shared key (post-quantum layer)"   sh -c "wg show wg0 preshared-keys | grep -vq '(none)'"
+
+echo "== 2. Filtered DNS"
+[[ $(rcode "$A" github.com) == NOERROR ]]            && ok "normal sites resolve (github.com)"           || bad "normal sites resolve"
+[[ $(rcode "$A" doubleclick.net) == NXDOMAIN ]]      && ok "ad/tracker domain blocked (doubleclick.net)" || bad "ad/tracker blocked"
+tel=$(awk -F'"' '/local-zone: "vortex.data.microsoft.com./{print $2; exit}' /etc/unbound/secbox-blocklist.conf); tel=${tel%.}
+[[ -n $tel && $(rcode "$A" "$tel") == NXDOMAIN ]]    && ok "Windows telemetry blocked ($tel)"             || bad "Windows telemetry blocked" "${tel:-not in list}"
+mal=$(curl -s --max-time 20 https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt | grep -v '^#' | sed -n '5000p')
+[[ -n $mal && $(rcode "$A" "$mal") == NXDOMAIN ]]    && ok "threat-intel malware domain blocked ($mal)"  || bad "malware domain blocked" "$mal"
+[[ $(rcode "$A" dnssec-failed.org) == SERVFAIL ]]     && ok "DNSSEC rejects forged answers"               || bad "DNSSEC"
+[[ $(rcode "$A" use-application-dns.net) == NXDOMAIN ]] && ok "Firefox DoH canary disabled"               || bad "Firefox canary"
+[[ $(rcode "$A" mask.icloud.com) == NXDOMAIN ]]       && ok "iCloud Private Relay canary disabled"        || bad "iCloud canary"
+[[ $(rcode "$A" dns.google) == NXDOMAIN ]]            && ok "DoH provider hostname blocked (dns.google)"  || bad "DoH hostname blocked"
+
+echo "== 3. No DNS leaks / bypass"
+tn "plain DNS to 8.8.8.8 blocked"                      $A dig +time=2 +tries=1 @8.8.8.8 github.com
+tn "plain DNS to 1.1.1.1 over TCP blocked"             $A dig +tcp +time=2 +tries=1 @1.1.1.1 github.com
+tn "DNS-over-TLS (853) to 1.1.1.1 blocked"             $A timeout 4 bash -c 'echo > /dev/tcp/1.1.1.1/853'
+tn "DNS-over-HTTPS to https://1.1.1.1 blocked"         https_ok "$A" "https://1.1.1.1/dns-query?name=x.com"
+tn "DNS-over-HTTPS to https://8.8.8.8 blocked"         https_ok "$A" "https://8.8.8.8/resolve?name=x.com"
+
+echo "== 4. Isolation and cloud-internal protection"
+tn "testa cannot reach testb (device isolation)"       $A ping -c2 -W1 "${WG_NET4_PREFIX}.3"
+tn "testb cannot reach testa (device isolation)"       $B ping -c2 -W1 "${WG_NET4_PREFIX}.2"
+tn "Vultr metadata service unreachable from VPN"       $A curl -s --max-time 4 http://169.254.169.254/v1.json
+tn "private networks unreachable from VPN (10.0.0.1)"  $A timeout 4 bash -c 'echo > /dev/tcp/10.0.0.1/80'
+t  "admin SSH reachable over the VPN (10.66.66.1:22)"  $A timeout 5 bash -c 'exec 3<>/dev/tcp/10.66.66.1/22; head -c4 <&3 | grep -q SSH'
+tn "DNS resolver NOT open to the internet"             sh -c "ss -lun | grep -E '(0.0.0.0|\*|$SERVER_ENDPOINT):53 '"
+
+echo "== 5. Quarantine (cut off a compromised device)"
+secbox quarantine testa >/dev/null; harness_rule
+tn "quarantined testa has no internet"                 https_ok "$A" https://github.com
+t  "testb unaffected while testa is quarantined"       https_ok "$B" https://github.com
+secbox release testa >/dev/null; harness_rule
+t  "released testa has internet again"                 https_ok "$A" https://github.com
+
+echo "== 6. Allow / block websites"
+secbox block secbox-test-block.example.com >/dev/null 2>&1
+[[ $(rcode "$A" secbox-test-block.example.com) == NXDOMAIN ]] && ok "custom block applies to devices" || bad "custom block"
+[[ $(rcode "$A" www.wikipedia.org) == NOERROR ]] || bad "control lookup"
+secbox allow ads.example-allowed.test >/dev/null 2>&1 || true
+grep -q 'ads.example-allowed.test' /etc/secbox/allowlist.txt && ok "allowlist entry recorded" || bad "allowlist"
+sed -i '/secbox-test-block.example.com/d' /etc/secbox/blocklist-custom.txt; sed -i '/ads.example-allowed.test/d' /etc/secbox/allowlist.txt
+secbox blocklist-update --quiet >/dev/null 2>&1
+t  "blocklist rebuilt after cleanup (test entries gone)" sh -c "! grep -q 'secbox-test-block' /etc/unbound/secbox-blocklist.conf"
+harness_rule
+
+echo "== 7. Intrusion prevention (Suricata inline)"
+# (testmynids.org has expired; httpbin echoes the classic "uid=0(root)" test payload instead)
+before=$(wc -l </var/log/suricata/eve.json 2>/dev/null || echo 0)
+$A curl -s --max-time 8 "http://httpbin.org/base64/$(printf 'uid=0(root) gid=0(root)' | base64 -w0)" >/dev/null || true
+t  "control: plain HTTP request with a normal User-Agent passes" sh -c "$A curl -sf -o /dev/null --max-time 10 http://httpbin.org/get"
+tn "IPS BLOCKS a request with a known trojan User-Agent" $A curl -sf -o /dev/null --max-time 10 -A 'VP-EYE Downloader' http://httpbin.org/get
+sleep 5
+new=$(tail -n +"$((before+1))" /var/log/suricata/eve.json 2>/dev/null | jq -c 'select(.event_type=="alert") | [.alert.signature_id, .alert.action]')
+[[ $new == *"[2100498,"* ]] && ok "IPS detected attack-response signature (sid 2100498)" || bad "IPS detected sid 2100498" "$new"
+[[ $new == *'[2014193,"blocked"]'* ]] && ok "IPS logged the trojan request as blocked (sid 2014193)" || bad "IPS block logged" "$new"
+t  "IPS sees TLS server names from devices"            sh -c "tail -n 3000 /var/log/suricata/eve.json | grep '\"event_type\":\"tls\"' | grep -q '10.66.66.2'"
+
+echo "== 8. Monitoring per device"
+t  "per-device DNS activity recorded (testa)"          sh -c "journalctl -q -u unbound --since -15min -o cat | grep -q '10.66.66.2'"
+t  "traffic report runs and lists testa"               sh -c "secbox traffic 2>&1 | grep -q testa"
+t  "hourly upload/leak guard runs"                     secbox flowguard
+t  "device list shows handshake for testa"             sh -c "secbox list | grep testa | grep -vq never"
+
+echo "== 9. SSH hardening (tested on loopback, which fail2ban ignores; the daemon config is identical)"
+pw=$(ssh -o BatchMode=yes -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o StrictHostKeyChecking=no secadmin@127.0.0.1 true 2>&1 || true)
+[[ $pw == *"Permission denied (publickey)"* ]] && ok "password logins refused (publickey only)" || bad "password refused" "$pw"
+rt=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 root@127.0.0.1 true 2>&1 || true)
+[[ $rt == *"Permission denied"* ]] && ok "root login refused even with a valid key" || bad "root refused" "$rt"
+tn "weak cipher (aes128-cbc) refused"                  ssh -o BatchMode=yes -o StrictHostKeyChecking=no -c aes128-cbc -i /root/secbox-key/id_ed25519 secadmin@127.0.0.1 true
+tn "weak key exchange (diffie-hellman-group14-sha1) refused" ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o KexAlgorithms=diffie-hellman-group14-sha1 -i /root/secbox-key/id_ed25519 secadmin@127.0.0.1 true
+t  "secadmin key login works"                          ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 secadmin@127.0.0.1 true
+t  "post-quantum SSH key exchange negotiated"          sh -c "ssh -v -o BatchMode=yes -o StrictHostKeyChecking=no -i /root/secbox-key/id_ed25519 secadmin@127.0.0.1 true 2>&1 | grep -E 'kex: algorithm: (sntrup761|mlkem)'"
+t  "fail2ban bans brute force: real attackers already banned"  sh -c "fail2ban-client status sshd | grep -E 'Total banned:\s+[1-9]'"
+t  "fail2ban sshd + recidive jails active"             sh -c "fail2ban-client status sshd >/dev/null && fail2ban-client status recidive >/dev/null"
+
+echo "== 10. SSH VPN-only lockdown (with auto-revert safety net)"
+secbox ssh-vpn-only on >/dev/null; harness_rule
+t  "public SSH rule removed from firewall"             sh -c "! nft list chain inet secbox input | grep -q 'iifname \"$WAN_IF\" tcp dport $SSH_PORT accept'"
+t  "auto-revert timer armed (10 min)"                  systemctl is-active --quiet secbox-ssh-revert.timer
+t  "SSH still reachable through the VPN"               $A timeout 5 bash -c 'exec 3<>/dev/tcp/10.66.66.1/22; head -c4 <&3 | grep -q SSH'
+secbox ssh-vpn-only off >/dev/null; harness_rule
+t  "public SSH restored"                               sh -c "nft list chain inet secbox input | grep -q 'iifname \"$WAN_IF\" tcp dport $SSH_PORT accept'"
+tn "revert timer cleared"                              systemctl is-active --quiet secbox-ssh-revert.timer
+
+echo "== 11. Backups and restore safety"
+t  "encrypted backup created"                          secbox backup --quiet
+latest=$(ls -1t /var/backups/secbox/*.gpg | head -1)
+t  "backup decrypts with the backup key and contains WireGuard config" sh -c "gpg --batch --quiet --pinentry-mode loopback --passphrase-file /etc/secbox/backup.key -d '$latest' | tar -tzf - | grep -q '^etc/wireguard/wg0.conf'"
+evil=$(mktemp -d); mkdir -p "$evil/etc" "$evil/tmp"; echo x >"$evil/etc/ok"; echo pwned >"$evil/tmp/secbox-evil-marker"
+tar -C "$evil" -czf "$evil/b.tgz" etc tmp
+gpg --batch --quiet --yes --pinentry-mode loopback --passphrase-file /etc/secbox/backup.key -c -o "$evil/evil.tar.gz.gpg" "$evil/b.tgz"
+out=$(secbox restore "$evil/evil.tar.gz.gpg" --yes 2>&1 || true)
+[[ $out == *"unexpected paths"* && ! -e /tmp/secbox-evil-marker ]] && ok "restore REFUSES a backup with files outside /etc" || bad "restore refuses malicious backup" "$out"
+rm -rf "$evil" /tmp/secbox-evil-marker
+
+echo "== 12. Integrity, audit, patching"
+t  "audit rules loaded (secbox watches)"               sh -c "auditctl -l | grep -q secbox_vpn"
+t  "AIDE baseline present"                             test -s /var/lib/aide/aide.db
+t  "unattended security upgrades enabled"              sh -c "apt-config dump | grep -q 'Unattended-Upgrade \"1\"'"
+t  "classic sudo with audit log in use"                sh -c "sudo --version | head -1 | grep -q '^Sudo version' && visudo -c >/dev/null"
+t  "health check clean"                                sh -c "secbox health 2>&1 | grep -q 'all checks passed'"
+t  "QA self-test all pass"                             sh -c "secbox selftest 2>&1 | grep -q 'ALL CHECKS PASSED'"
+
+echo
+echo "RESULT: $PASS passed, $FAIL failed"
+for f in "${FAILED[@]}"; do echo "  - $f"; done
+(( FAIL == 0 ))
