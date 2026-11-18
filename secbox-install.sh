@@ -97,7 +97,7 @@ apt-get "${APT_OPTS[@]}" update
 apt-get "${APT_OPTS[@]}" full-upgrade
 apt-get "${APT_OPTS[@]}" install --no-install-recommends \
   wireguard wireguard-tools qrencode nftables unbound dns-root-data bind9-dnsutils \
-  fail2ban python3-systemd aide auditd apparmor apparmor-utils chrony \
+  fail2ban python3-systemd aide aide-common auditd apparmor apparmor-utils chrony \
   unattended-upgrades needrestart lynis curl ca-certificates gnupg openssl \
   libpam-tmpdir apt-show-versions whiptail jq conntrack
 if [[ $IPS_MODE != off ]]; then
@@ -137,6 +137,16 @@ chown "$ADMIN_USER:$ADMIN_USER" "$AK"; chmod 600 "$AK"
 grep -qE '^(ssh-|ecdsa-|sk-)' "$AK" || die "no SSH public key found. Add an SSH key when deploying on Vultr, or set SSH_PUBKEY. (Stopping now so you are not locked out.)"
 
 SUDO_PASS=""
+# Ubuntu 25.10+ defaults to sudo-rs, which does not support "Defaults logfile" (used for the sudo audit log).
+# Switch to classic sudo (sudo.ws) when available; undo with: update-alternatives --auto sudo
+if sudo --version 2>/dev/null | head -1 | grep -q sudo-rs; then
+  [[ -x /usr/bin/sudo.ws ]] || apt-get "${APT_OPTS[@]}" install --no-install-recommends sudo || true
+  if [[ -x /usr/bin/sudo.ws ]]; then
+    update-alternatives --set sudo /usr/bin/sudo.ws >/dev/null && echo "Switched sudo-rs -> classic sudo (needed for the sudo audit log)"
+  else
+    echo "WARNING: classic sudo unavailable; continuing with sudo-rs (no separate sudo log file)"
+  fi
+fi
 if [[ $NEW_USER == yes ]]; then
   SUDO_PASS=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | cut -c1-22)
   echo "$ADMIN_USER:$SUDO_PASS" | chpasswd
@@ -150,7 +160,10 @@ Defaults passwd_tries=3
 EOF
 chmod 440 /etc/sudoers.d/90-secbox
 touch /var/log/sudo.log; chmod 600 /var/log/sudo.log
-visudo -cf /etc/sudoers.d/90-secbox >/dev/null || { rm -f /etc/sudoers.d/90-secbox; die "sudoers validation failed"; }
+if ! visudo -cf /etc/sudoers.d/90-secbox >/dev/null 2>&1; then
+  sed -i '/^Defaults logfile=/d' /etc/sudoers.d/90-secbox   # sudo-rs fallback
+  visudo -cf /etc/sudoers.d/90-secbox >/dev/null || { rm -f /etc/sudoers.d/90-secbox; die "sudoers validation failed"; }
+fi
 
 # ----------------------------------------------------------------------------- 3. secbox CLI + config
 step "Installing the secbox management tool"
@@ -613,15 +626,18 @@ cmd_isolation() {
 }
 
 # ----------------------------------------------------------------------------- DNS filtering
-HZ="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains"
-SB_BASE="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts https://urlhaus.abuse.ch/downloads/hostfile/"
+# hagezi lists live under wildcard/<name>-onlydomains.txt (the old domains/<name>.txt paths now 404)
+HZ="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard"
+hz() { echo "$HZ/$1-onlydomains.txt"; }
+# URLhaus retired its hostfile (HTTP 410); hagezi TIF mini (threat-intel feeds incl. URLhaus) replaces it on 2 GB+ levels
+SB_BASE="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
 NATIVE="native.winoffice native.apple native.samsung native.xiaomi native.amazon native.tiktok native.lgwebos native.roku native.huawei native.oppo-realme native.vivo"
 blocklist_urls() {
   local n urls
   case $PRIVACY_LEVEL in
     standard) urls="$SB_BASE" ;;
-    strict)   urls="$SB_BASE $HZ/pro.txt $HZ/doh.txt"; for n in $NATIVE; do urls+=" $HZ/$n.txt"; done ;;
-    max)      urls="$SB_BASE $HZ/pro.plus.txt $HZ/doh-vpn-proxy-bypass.txt $HZ/doh.txt"; for n in $NATIVE; do urls+=" $HZ/$n.txt"; done ;;
+    strict)   urls="$SB_BASE $(hz tif.mini) $(hz pro) $(hz doh)"; for n in $NATIVE; do urls+=" $(hz "$n")"; done ;;
+    max)      urls="$SB_BASE $(hz tif.mini) $(hz pro.plus) $(hz doh-vpn-proxy-bypass) $(hz doh)"; for n in $NATIVE; do urls+=" $(hz "$n")"; done ;;
     custom)   urls="$BLOCKLIST_URLS" ;;
     *)        urls="$SB_BASE" ;;
   esac
@@ -782,7 +798,7 @@ collect_issues() {
     nft -f "$NFT_CONF" >/dev/null 2>&1 && echo "firewall rules were missing - restored" \
       || echo "FIREWALL NOT LOADED"
   fi
-  if [[ -z $(dig +short +time=3 +tries=1 @127.0.0.1 one.one.one.one A 2>/dev/null) ]]; then
+  if [[ -z $(dig +short +time=3 +tries=1 @127.0.0.1 archive.ubuntu.com A 2>/dev/null) ]]; then
     echo "DNS resolver not answering"
   fi
   pct=$(df --output=pcent / | tail -1 | tr -dc '0-9')
@@ -1284,35 +1300,37 @@ st_check() { # label function [args]
   if "$@" >/dev/null 2>&1; then printf '  [PASS] %s\n' "$label"
   else printf '  [FAIL] %s\n' "$label"; ST_FAIL=$((ST_FAIL+1)); fi
 }
+# has: like "grep -q" but reads all input, so "set -o pipefail" never sees SIGPIPE from the writer
+has() { grep "$@" >/dev/null; }
 t_svc()     { systemctl is-active --quiet "$1"; }
 t_wg()      { [[ $(wg show wg0 listen-port) == "$WG_PORT" ]]; }
-t_fw()      { nft list chain inet secbox input | grep -q 'policy drop'; }
+t_fw()      { nft list chain inet secbox input | has 'policy drop'; }
 t_fw_ssh()  {
-  if [[ $SSH_PUBLIC == no ]]; then ! nft list chain inet secbox input | grep -q "iifname \"${WAN_IF}\" tcp dport ${SSH_PORT} accept"
-  else nft list chain inet secbox input | grep -q "iifname \"${WAN_IF}\" tcp dport ${SSH_PORT} accept"; fi
+  if [[ $SSH_PUBLIC == no ]]; then ! nft list chain inet secbox input | has "iifname \"${WAN_IF}\" tcp dport ${SSH_PORT} accept"
+  else nft list chain inet secbox input | has "iifname \"${WAN_IF}\" tcp dport ${SSH_PORT} accept"; fi
 }
-t_nat()     { nft list chain inet secbox postrouting | grep -q masquerade; }
-t_dns()     { [[ -n $(dig +short +time=3 +tries=1 @127.0.0.1 one.one.one.one A) ]]; }
+t_nat()     { nft list chain inet secbox postrouting | has masquerade; }
+t_dns()     { [[ -n $(dig +short +time=3 +tries=1 @127.0.0.1 archive.ubuntu.com A) ]]; }
 t_block()   {
   local d; d=$(awk -F'"' '/local-zone/{print $2; exit}' "$UNBOUND_BLOCKLIST")
-  [[ -n $d ]] && dig +time=3 +tries=1 @127.0.0.1 "$d" A | grep -q 'status: NXDOMAIN'
+  [[ -n $d ]] && dig +time=3 +tries=1 @127.0.0.1 "$d" A | has 'status: NXDOMAIN'
 }
-t_dnssec()  { dig +time=5 +tries=1 @127.0.0.1 dnssec-failed.org A | grep -q 'status: SERVFAIL'; }
-t_ssh()     { sshd -t && sshd -T | grep -qx 'passwordauthentication no' && sshd -T | grep -qx 'permitrootlogin no'; }
+t_dnssec()  { dig +time=5 +tries=1 @127.0.0.1 dnssec-failed.org A | has 'status: SERVFAIL'; }
+t_ssh()     { sshd -t && sshd -T | has -ix 'passwordauthentication no' && sshd -T | has -ix 'permitrootlogin no'; }
 t_f2b()     { fail2ban-client status sshd; }
-t_audit()   { auditctl -l | grep -q secbox_vpn; }
+t_audit()   { auditctl -l | has secbox_vpn; }
 t_aa()      { aa-enabled -q || [[ $(cat /sys/module/apparmor/parameters/enabled) == Y ]]; }
-t_uu()      { apt-config dump | grep -q 'APT::Periodic::Unattended-Upgrade "1"'; }
+t_uu()      { apt-config dump | has 'APT::Periodic::Unattended-Upgrade "1"'; }
 t_fwd()     { [[ $(sysctl -n net.ipv4.ip_forward) == 1 ]]; }
-t_time()    { chronyc tracking | grep -q 'Leap status *: Normal'; }
+t_time()    { chronyc tracking | has 'Leap status *: Normal'; }
 t_disk()    { (( $(df --output=pcent / | tail -1 | tr -dc '0-9') < 90 )); }
 t_backup()  { [[ -n $(find "$BACKUP_DIR" -name '*.gpg' -mtime -2 | head -1) ]]; }
 t_perms()   { [[ $(stat -c %a "$WG_DIR/server.key") == 600 && $(stat -c %a "$ENV_FILE") == 600 ]]; }
-t_canary()  { dig +time=3 +tries=1 @127.0.0.1 use-application-dns.net A | grep -q 'status: NXDOMAIN'; }
-t_ips()     { systemctl is-active --quiet secbox-ips && nft list chain inet secbox ips_inline | grep -q queue; }
-t_doh()     { nft list chain inet secbox forward | grep -q '@doh4'; }
+t_canary()  { dig +time=3 +tries=1 @127.0.0.1 use-application-dns.net A | has 'status: NXDOMAIN'; }
+t_ips()     { systemctl is-active --quiet secbox-ips && nft list chain inet secbox ips_inline | has queue; }
+t_doh()     { nft list chain inet secbox forward | has '@doh4'; }
 t_quar()    { nft list set inet secbox quarantine4 >/dev/null; }
-t_dnslog()  { journalctl -q -u unbound --since -2h -o cat | grep -q 'info: 1'; }
+t_dnslog()  { journalctl -q -u unbound --since -2h -o cat | has 'info: 1'; }
 t_flowg()   { systemctl is-active --quiet secbox-flowguard.timer; }
 t_listsz()  { local n; n=$(cat "$STATE_DIR/blocklist-count"); case $PRIVACY_LEVEL in standard) (( n > 20000 ));; *) (( n > 100000 ));; esac; }
 t_timers()  { systemctl is-active --quiet secbox-health.timer && systemctl is-active --quiet secbox-daily.timer \
@@ -1445,7 +1463,7 @@ cmd_restore() {
   tmp=$(mktemp)
   gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$ETC_DIR/backup.key" -d "$f" >"$tmp" \
     || { rm -f "$tmp"; die "cannot decrypt (was it made on another server? decrypt manually with your backup passphrase)"; }
-  if tar -tzf "$tmp" | grep -qvE '^etc/' || tar -tzf "$tmp" | grep -q '\.\.'; then
+  if tar -tzf "$tmp" | has -vE '^etc/' || tar -tzf "$tmp" | has '\.\.'; then
     rm -f "$tmp"; die "backup contains unexpected paths — refusing to restore"
   fi
   info "Taking a safety backup of the current settings first"
@@ -1873,7 +1891,7 @@ score() { # name os kind -> "ok/total" or "-"
   [[ -f $f ]] || { echo "-"; return; }
   total=$(checklist "$(kind_list "$3" "$2")" | grep -c .)
   while read -r id; do
-    [[ -n $id ]] && checklist "$(kind_list "$3" "$2")" | cut -d'|' -f1 | grep -qx "$id" && ok=$((ok+1))
+    [[ -n $id ]] && checklist "$(kind_list "$3" "$2")" | cut -d'|' -f1 | grep -x "$id" >/dev/null && ok=$((ok+1))
   done <"$f"
   echo "$ok/$total"
 }
@@ -2373,6 +2391,19 @@ else
 fi
 chmod 600 /etc/wireguard/*
 systemctl enable wg-quick@wg0 >/dev/null 2>&1
+# Ubuntu 26.x ships an AppArmor profile for wg-quick whose "ip" sub-profile lacks net_bind_service,
+# so a ListenPort below 1024 (e.g. 443) fails with "RTNETLINK answers: Permission denied".
+AA_WGQ=/etc/apparmor.d/wg-quick
+if (( WG_PORT < 1024 )) && [[ -f $AA_WGQ ]] && ! grep -q net_bind_service "$AA_WGQ"; then
+  [[ -f $AA_WGQ.secbox-orig ]] || cp -p "$AA_WGQ" "$AA_WGQ.secbox-orig"
+  sed -i '/^  profile ip \/usr\/bin\/ip {/,/^  }/ s/^\(    capability net_admin,\)$/\1\n    # secbox: WireGuard ListenPort < 1024 needs net_bind_service\n    capability net_bind_service,/' "$AA_WGQ"
+  if grep -q net_bind_service "$AA_WGQ" && apparmor_parser -r "$AA_WGQ" 2>/dev/null; then
+    echo "AppArmor: allowed wg-quick to bind UDP port $WG_PORT"
+  else
+    cp -p "$AA_WGQ.secbox-orig" "$AA_WGQ"; apparmor_parser -r "$AA_WGQ" 2>/dev/null || true
+    echo "WARNING: could not adjust the wg-quick AppArmor profile; use a WG_PORT above 1023 if WireGuard fails"
+  fi
+fi
 systemctl restart wg-quick@wg0
 
 # ----------------------------------------------------------------------------- 6. firewall
@@ -2480,7 +2511,7 @@ unbound-checkconf
 systemctl enable unbound >/dev/null 2>&1
 systemctl restart unbound
 sleep 2
-if [[ -z $(dig +short +time=5 +tries=2 @127.0.0.1 one.one.one.one A || true) ]]; then
+if [[ -z $(dig +short +time=5 +tries=2 @127.0.0.1 archive.ubuntu.com A || true) ]]; then
   echo "WARNING: the private DNS resolver is not answering yet. Check: journalctl -u unbound"
 fi
 /usr/local/sbin/secbox set DNS_LOGGING "$DNS_LOGGING" >/dev/null || echo "WARNING: could not apply DNS logging setting"
@@ -2777,6 +2808,9 @@ systemd-run --quiet --unit=secbox-firstrun --description="SecBox AIDE baseline +
 
 # ----------------------------------------------------------------------------- 15. first-login notes
 CRED="/home/$ADMIN_USER/SECBOX-FIRST-LOGIN.txt"
+# On a re-run the user already exists: keep the sudo password line from the earlier first-login file
+OLD_PASS_LINE=""
+[[ -z $SUDO_PASS && -f $CRED ]] && OLD_PASS_LINE=$(grep -m1 "sudo password for $ADMIN_USER :" "$CRED" || true)
 {
   echo "=============================================================="
   echo " SecBox $SECBOX_VERSION installed $(date -u '+%F %T UTC')"
@@ -2789,7 +2823,7 @@ CRED="/home/$ADMIN_USER/SECBOX-FIRST-LOGIN.txt"
     echo "  sudo password for $ADMIN_USER : $SUDO_PASS"
     echo "      (change any time with: passwd)"
   else
-    echo "  sudo password : unchanged (existing user)"
+    if [[ -n $OLD_PASS_LINE ]]; then echo "$OLD_PASS_LINE"; else echo "  sudo password : unchanged (existing user)"; fi
   fi
   echo "  backup passphrase            : $BACKUP_PASS"
   echo "      (needed to restore encrypted backups if this server is lost)"
