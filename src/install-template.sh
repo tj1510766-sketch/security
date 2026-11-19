@@ -264,14 +264,25 @@ fs.protected_symlinks = 1
 fs.protected_fifos = 2
 fs.protected_regular = 2
 fs.suid_dumpable = 0
+# room for many devices; each device is capped at CT_LIMIT_PER_DEVICE by the firewall
+net.netfilter.nf_conntrack_max = 262144
 # --- performance / availability
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
 modprobe tcp_bbr 2>/dev/null || true
+echo nf_conntrack >/etc/modules-load.d/secbox-conntrack.conf   # loaded before sysctl runs at boot
+modprobe nf_conntrack 2>/dev/null || true
 sysctl --system >/dev/null 2>&1 || echo "(some kernel settings are not supported on this kernel; the rest were applied)"
 
 echo '* hard core 0' >/etc/security/limits.d/99-secbox.conf
+# apport (crash reporter) re-enables SUID core dumps (fs.suid_dumpable=2) and writes process
+# memory to /var/crash - not wanted on a security gateway
+if [[ -f /etc/default/apport ]]; then
+  sed -i 's/^enabled=.*/enabled=0/' /etc/default/apport
+  systemctl disable --now apport.service >/dev/null 2>&1 || true
+  sysctl -qw fs.suid_dumpable=0
+fi
 install -d /etc/systemd/coredump.conf.d
 printf '[Coredump]\nStorage=none\nProcessSizeMax=0\n' >/etc/systemd/coredump.conf.d/secbox.conf
 
@@ -384,6 +395,11 @@ server:
   private-address: fd00::/8
   private-address: fe80::/10
   private-address: ::ffff:0:0/96
+  # ...and toward the device itself / "0.0.0.0-day" (websites attacking local services)
+  private-address: 127.0.0.0/8
+  private-address: 0.0.0.0/8
+  private-address: ::1/128
+  private-address: ::/128
   tls-cert-bundle: /etc/ssl/certs/ca-certificates.crt
   verbosity: 1
 
@@ -440,6 +456,7 @@ UsePAM yes
 MaxAuthTries 3
 MaxSessions 4
 MaxStartups 10:30:60
+PerSourceMaxStartups 3
 LoginGraceTime 20
 ClientAliveInterval 300
 ClientAliveCountMax 2

@@ -39,7 +39,7 @@ load_env() {
   : "${NTFY_TOPIC:=}" "${ADMIN_USER:=secadmin}" "${BLOCKLIST_URLS:=}"
   : "${PRIVACY_LEVEL:=standard}" "${BLOCKLIST_EXTRA:=}" "${IPS_MODE:=off}" "${DOH_BLOCK:=yes}"
   : "${UPLOAD_ALERT_MB:=500}" "${AUTO_QUARANTINE:=no}" "${DNS_LOGGING:=yes}" "${QUARANTINE:=}"
-  : "${MODULE_LOCK:=no}" "${SMTP_BLOCK:=yes}" "${SSH_MFA:=no}" "${REBOOT_TIME:=17:30}"
+  : "${CT_LIMIT_PER_DEVICE:=4096}" "${MODULE_LOCK:=no}" "${SMTP_BLOCK:=yes}" "${SSH_MFA:=no}" "${REBOOT_TIME:=17:30}"
   SERVICES=("${CORE_SERVICES[@]}")
   [[ $IPS_MODE != off ]] && SERVICES+=(secbox-ips)
   return 0
@@ -263,9 +263,10 @@ render_firewall() {
   done
   if [[ $DOH_BLOCK == yes ]]; then
     doh_rules="
-    # Block encrypted-DNS bypass (DoH/DoT to public resolvers) so no app can hide its lookups
-    iifname \"wg0\" ip daddr @doh4 meta l4proto { tcp, udp } th dport { 443, 853 } drop
-    iifname \"wg0\" ip6 daddr @doh6 meta l4proto { tcp, udp } th dport { 443, 853 } drop"
+    # Block DNS-filter bypass via public resolvers: DoH/DoT/DoQ and plain DNS on alternate
+    # ports (e.g. OpenDNS 5353, Quad9 9953) — devices may not talk to these addresses at all
+    iifname \"wg0\" ip daddr @doh4 drop
+    iifname \"wg0\" ip6 daddr @doh6 drop"
   fi
   if [[ $IPS_MODE != off && ${1:-} != --no-ips ]]; then
     ips_chain="
@@ -280,9 +281,7 @@ render_firewall() {
   fi
   if [[ $SSH_PUBLIC == yes ]]; then
     ssh_rules="
-    # SSH from the internet: per-IP rate limit, then allow (fail2ban bans repeat offenders)
-    meta nfproto ipv4 tcp dport ${SSH_PORT} ct state new add @ssh_rate4 { ip saddr limit rate over 6/minute burst 6 packets } drop
-    meta nfproto ipv6 tcp dport ${SSH_PORT} ct state new add @ssh_rate6 { ip6 saddr limit rate over 6/minute burst 6 packets } drop
+    # SSH from the internet: rate-limited above, then allowed (fail2ban bans repeat offenders)
     iifname \"${WAN_IF}\" tcp dport ${SSH_PORT} accept"
   else
     ssh_rules="
@@ -310,6 +309,8 @@ delete table inet secbox
 table inet secbox {
   set ssh_rate4 { type ipv4_addr; flags dynamic,timeout; timeout 1m; }
   set ssh_rate6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; }
+  set ct_dev4 { type ipv4_addr; size 65535; flags dynamic; }
+  set ct_dev6 { type ipv6_addr; size 65535; flags dynamic; }
 
   set quarantine4 {
     type ipv4_addr;${q4:+
@@ -330,7 +331,8 @@ table inet secbox {
 
   set private4 {
     type ipv4_addr; flags interval;
-    elements = { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 }
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24,
+                 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }
   }
 
   chain input {
@@ -355,6 +357,10 @@ table inet secbox {
 
     # Services for VPN devices only: filtered DNS + admin SSH
     iifname "wg0" meta l4proto { tcp, udp } th dport 53 accept
+    # SSH: per-address rate limit for everyone - internet AND VPN devices (a compromised
+    # device must not be able to flood or brute-force the admin port; VPN IPs skip fail2ban)
+    meta nfproto ipv4 tcp dport ${SSH_PORT} ct state new add @ssh_rate4 { ip saddr limit rate over 6/minute burst 6 packets } drop
+    meta nfproto ipv6 tcp dport ${SSH_PORT} ct state new add @ssh_rate6 { ip6 saddr limit rate over 6/minute burst 6 packets } drop
     iifname "wg0" tcp dport ${SSH_PORT} accept
 ${ssh_rules}
 
@@ -383,7 +389,7 @@ ${doh_rules}
 
     # Devices may not reach private/cloud-internal networks (e.g. Vultr metadata)
     iifname "wg0" ip daddr @private4 drop
-    iifname "wg0" ip6 daddr { fc00::/7, fe80::/10 } drop
+    iifname "wg0" ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } drop
 
 ${smtp_rule}
     # Devices -> internet
@@ -394,6 +400,16 @@ ${smtp_rule}
 
   chain output {
     type filter hook output priority filter; policy accept;
+  }
+
+  # One device may hold at most ${CT_LIMIT_PER_DEVICE} open connections, so a hacked device cannot
+  # fill the server's connection table and knock every other device offline. (Counted at
+  # postrouting, i.e. after the inline IPS verdict: connections still waiting in the IPS
+  # queue are not yet confirmed and would otherwise be missed by the counter.)
+  chain ctlimit {
+    type filter hook postrouting priority filter; policy accept;
+    iifname "wg0" ct state new add @ct_dev4 { ip saddr ct count over ${CT_LIMIT_PER_DEVICE} } drop
+    iifname "wg0" ct state new add @ct_dev6 { ip6 saddr ct count over ${CT_LIMIT_PER_DEVICE} } drop
   }
 ${ips_chain}
   chain postrouting {
@@ -482,6 +498,14 @@ blocklist_urls() {
   echo "$urls $BLOCKLIST_EXTRA"
 }
 
+protected_domains() { # names SecBox itself depends on; never blocked
+  printf '%s\n' archive.ubuntu.com security.ubuntu.com ports.ubuntu.com esm.ubuntu.com \
+    changelogs.ubuntu.com ntp.ubuntu.com motd.ubuntu.com api.snapcraft.io \
+    dns.quad9.net security.cloudflare-dns.com rules.emergingthreats.net openinfosecfoundation.org
+  sed -E 's#^[a-z]+://##; s#[/:].*##' <<<"${NTFY_SERVER:-https://ntfy.sh}"
+  local u; for u in $(blocklist_urls); do sed -E 's#^[a-z]+://##; s#[/:].*##' <<<"$u"; done
+}
+
 cmd_blocklist_update() {
   need_root blocklist-update; load_env
   local tmpd raw domains new count u failed=0
@@ -516,6 +540,15 @@ cmd_blocklist_update() {
       "$domains" >"$domains.allowed" || true
     mv "$domains.allowed" "$domains"
   fi
+
+  local prot; prot=$(protected_domains | tr '\n' ' ')
+  awk -v prot="$prot" 'BEGIN { n=split(prot, P, " ") }
+       { for (i=1;i<=n;i++) if (P[i]==$1 || substr(P[i], length(P[i])-length($1)) == "." $1) { dropped[$1]=1; next } print }
+       END { for (d in dropped) print "protected domain not blocked: " d > "/dev/stderr" }' \
+    "$domains" >"$domains.prot" 2>"$tmpd/prot.log" || true
+  mv "$domains.prot" "$domains"
+  [[ -s $tmpd/prot.log && ${1:-} != --quiet ]] && sed 's/^/  /' "$tmpd/prot.log"
+  [[ -s $tmpd/prot.log ]] && logger -t secbox "blocklist: $(tr '\n' ';' <"$tmpd/prot.log")" || true
 
   count=$(wc -l <"$domains")
   if (( count < 1000 )) && [[ -n $(blocklist_urls) ]]; then
@@ -590,14 +623,31 @@ cmd_aide_accept() {
 }
 
 # ----------------------------------------------------------------------------- backups
+BACKUP_PATHS=(etc/wireguard etc/secbox etc/unbound/unbound.conf.d etc/nftables.conf etc/ssh/sshd_config.d
+              etc/fail2ban/jail.local etc/audit/rules.d etc/sysctl.d/99-secbox.conf)
+
+# A backup may only contain plain files/directories under the paths SecBox backs up:
+# no symlinks/hardlinks/devices, no '..', nothing else in /etc (e.g. sudoers.d, cron.d)
+backup_paths_ok() { # tarball
+  local listing; listing=$(tar -tvzf "$1" 2>/dev/null) || return 1
+  awk '{ print substr($1,1,1) }' <<<"$listing" | has -v '^[-d]$' && return 1
+  local p ok b
+  while IFS= read -r p; do
+    [[ $p == *..* ]] && return 1
+    ok=no
+    for b in "${BACKUP_PATHS[@]}"; do [[ ${p%/} == "$b" || $p == "$b"/* || "$b" == "${p%/}"/* ]] && { ok=yes; break; }; done
+    [[ $ok == yes ]] || return 1
+  done < <(tar -tzf "$1")
+  return 0
+}
+
 cmd_backup() {
   need_root backup; load_env
   install -d -m 700 "$BACKUP_DIR"
   [[ -s $ETC_DIR/backup.key ]] || { warn "backup key $ETC_DIR/backup.key missing"; return 1; }
   local f p paths=()
   f="$BACKUP_DIR/secbox-$(host)-$(date -u +%Y%m%dT%H%M%SZ).tar.gz.gpg"
-  for p in etc/wireguard etc/secbox etc/unbound/unbound.conf.d etc/nftables.conf etc/ssh/sshd_config.d \
-           etc/fail2ban/jail.local etc/audit/rules.d etc/sysctl.d/99-secbox.conf; do
+  for p in "${BACKUP_PATHS[@]}"; do
     [[ -e /$p ]] && paths+=("$p")
   done
   if ! tar -C / --exclude=etc/secbox/backup.key -czf - "${paths[@]}" 2>/dev/null \
@@ -1285,7 +1335,45 @@ cmd_flowguard() {
       fi
     fi
   done < <(wg show wg0 transfer)
+  dns_tunnel_scan || true
   ips_alert_scan || true
+}
+
+# DNS tunnelling: malware/exfiltration tools hide data in long random sub-domain lookups
+# (e.g. 4f1c9a...e2.17.evil.com). Flag a device that, within the last hour, looked up many
+# distinct names under one domain whose first label is long and random-looking.
+DNS_TUNNEL_NAMES=${DNS_TUNNEL_NAMES:-100}   # distinct long names per domain per hour
+dns_tunnel_scan() {
+  [[ $DNS_LOGGING == yes ]] || return 0
+  local f name ip line dom cnt
+  declare -A DEV
+  for f in "$CLIENT_DIR"/*.conf; do
+    [[ -e $f ]] || continue
+    name=$(basename "$f" .conf); ip=$(dev_ip4 "$name"); [[ -n $ip ]] && DEV[$ip]=$name
+    ip=$(dev_ip6 "$name"); [[ -n $ip ]] && DEV[$ip]=$name
+  done
+  install -d -m 700 "$TRAFFIC_DIR"
+  while read -r ip dom cnt; do
+    name=${DEV[$ip]:-$ip}
+    grep -qF "$(date '+%F %H') $name: dns tunnel $dom" "$TRAFFIC_DIR/anomalies.log" 2>/dev/null && continue   # once per hour
+    line="dns tunnel $dom: $cnt random-looking look-ups in the last hour (possible data exfiltration or malware command channel)"
+    logger -t secbox "dns anomaly: $name $line" || true
+    echo "$(date '+%F %H:%M') $name: $line" >>"$TRAFFIC_DIR/anomalies.log"
+    echo "$name: $line"
+    if [[ $AUTO_QUARANTINE == yes ]] && ! grep -qw "$name" <<<"${QUARANTINE//,/ }" && [[ -f $CLIENT_DIR/$name.conf ]]; then
+      quarantine_set "$name" on
+      notify "SecBox $(host): $name QUARANTINED" urgent "rotating_light,lock" \
+        "Possible DNS tunnelling: $name made $cnt random-looking look-ups under $dom. Its internet access is cut. Check it, then: sudo secbox release $name"
+    else
+      notify "SecBox $(host): possible DNS tunnelling from $name" high "warning,detective" \
+        "$name made $cnt random-looking look-ups under $dom in the last hour. Block the domain: sudo secbox block $dom   Cut the device off: sudo secbox quarantine $name"
+    fi
+  done < <(dns_queries 1 | awk -v min="$DNS_TUNNEL_NAMES" '
+      { ip=$1; q=$2; n=split(q, p, ".")
+        if (n < 3 || length(p[1]) < 20 || p[1] !~ /[0-9]/) next
+        dom = (n>=3 && p[n-1] ~ /^(com|net|org|gov|edu|co|ac)$/ && length(p[n])==2 && n>=4) ? p[n-2]"."p[n-1]"."p[n] : p[n-1]"."p[n]
+        k = ip SUBSEP dom; if (!((k, q) in seen)) { seen[k, q]=1; c[k]++ } }
+      END { for (k in c) if (c[k] >= min) { split(k, a, SUBSEP); print a[1], a[2], c[k] } }')
 }
 
 sum_traffic() { # device hours -> "upbytes downbytes peakup"
@@ -1527,12 +1615,13 @@ cmd_set() {
   local k=${1:-} v=${2:-}
   case $k in
     UPLOAD_ALERT_MB) [[ $v =~ ^[0-9]+$ && $v -ge 10 ]] || die "UPLOAD_ALERT_MB must be a number >= 10" ;;
+    CT_LIMIT_PER_DEVICE) [[ $v =~ ^[0-9]+$ && $v -ge 256 && $v -le 65536 ]] || die "CT_LIMIT_PER_DEVICE must be a number from 256 to 65536" ;;
     AUTO_QUARANTINE|DOH_BLOCK|DNS_LOGGING|MODULE_LOCK|SMTP_BLOCK) [[ $v == yes || $v == no ]] || die "$k must be yes or no" ;;
-    *) die "settable: UPLOAD_ALERT_MB <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no)" ;;
+    *) die "settable: UPLOAD_ALERT_MB <n> | CT_LIMIT_PER_DEVICE <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no)" ;;
   esac
   set_env "$k" "$v"; load_env
   case $k in
-    DOH_BLOCK|SMTP_BLOCK) cmd_firewall --quiet ;;
+    DOH_BLOCK|SMTP_BLOCK|CT_LIMIT_PER_DEVICE) cmd_firewall --quiet ;;
     DNS_LOGGING) apply_dns_logging ;;
     MODULE_LOCK) [[ $v == yes ]] && echo "Takes effect at the next reboot (kernel module loading is then locked until the following reboot)."
                  [[ $v == no && $(sysctl -n kernel.modules_disabled) == 1 ]] && echo "Module loading stays locked until the next reboot." ;;
@@ -1745,7 +1834,7 @@ cmd_restore() {
   tmp=$(mktemp)
   gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$ETC_DIR/backup.key" -d "$f" >"$tmp" \
     || { rm -f "$tmp"; die "cannot decrypt (was it made on another server? decrypt manually with your backup passphrase)"; }
-  if tar -tzf "$tmp" | has -vE '^etc/' || tar -tzf "$tmp" | has '\.\.'; then
+  if ! backup_paths_ok "$tmp"; then
     rm -f "$tmp"; die "backup contains unexpected paths — refusing to restore"
   fi
   info "Taking a safety backup of the current settings first"

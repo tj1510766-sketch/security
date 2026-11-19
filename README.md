@@ -277,7 +277,10 @@ sudo secbox traffic laptop 168  # one device, last 7 days
 | **Intrusion prevention** (Suricata, inline) | Every packet to and from your devices is checked against tens of thousands of Emerging Threats signatures. Malware command-and-control, botnets, compromised hosts, phishing, crypto-miners and exploit kits are **blocked**; everything else raises an alert. It's fail-open, so if the engine restarts your internet keeps working. |
 | **Upload anomaly guard** | Each device's hourly upload is compared with your limit (default 500 MB/hour) and with 8× its own 7-day average, and you get a phone alert. With `AUTO_QUARANTINE yes` the device is also cut off. |
 | **Quarantine** | `sudo secbox quarantine <device>` cuts all its internet traffic instantly, including open connections. Release it with `secbox release <device>`. |
-| **No hidden lookups** | Plain DNS, DNS-over-TLS and DNS-over-HTTPS to public resolvers are all blocked, and Firefox's automatic DoH and iCloud Private Relay are told to stand down. |
+| **No hidden lookups** | Plain DNS, DNS-over-TLS and DNS-over-HTTPS to public resolvers are all blocked (devices can't talk to known public resolvers on any port, which also stops DNS on alternate ports such as 5353), and Firefox's automatic DoH and iCloud Private Relay are told to stand down. |
+| **DNS-rebinding protection** | Answers that point at private, loopback or `0.0.0.0` addresses are stripped, so a malicious website can't use DNS to reach services on your devices or the gateway. |
+| **DNS-tunnelling alerts** | The hourly guard flags a device that makes many random-looking look-ups under one domain (a common way for malware to smuggle data out). With `AUTO_QUARANTINE yes` the device is cut off. |
+| **Connection cap per device** | One device can hold at most `CT_LIMIT_PER_DEVICE` (default 4096) open connections, so a hacked device can't fill the connection table and knock everyone else offline. |
 | **No spam from your IP** | VPN devices cannot send mail directly on port 25. Normal mail apps use ports 465/587, which still work. |
 | **Cloud-internal networks** | Devices can't reach the Vultr metadata service or other private networks. |
 
@@ -613,7 +616,7 @@ All commands run as `sudo secbox <command>`.
 | `allow <domain>` / `block <domain>` | Never block / always block a domain |
 | `privacy standard\|strict\|max` | Tracker and telemetry blocking level |
 | `ips status\|alerts [hours]\|update\|ips\|ids\|off` | Intrusion prevention |
-| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SMTP_BLOCK`, `MODULE_LOCK` |
+| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `CT_LIMIT_PER_DEVICE`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SMTP_BLOCK`, `MODULE_LOCK` |
 
 **Data flow**
 | Command | Does |
@@ -676,7 +679,8 @@ Set these in the SETTINGS block at the top of `secbox-install.sh`, or as environ
 | `PRIVACY_LEVEL` | `auto` | `standard` / `strict` / `max` (auto = strict on 2 GB+) |
 | `IPS_MODE` | `auto` | `ips` / `ids` / `off` (auto = ips on 2 GB+) |
 | `UPLOAD_ALERT_MB` | `500` | Hourly upload alert threshold per device |
-| `AUTO_QUARANTINE` | `no` | Cut off a device automatically on suspicious upload |
+| `AUTO_QUARANTINE` | `no` | Cut off a device automatically on suspicious upload or DNS tunnelling |
+| `CT_LIMIT_PER_DEVICE` | `4096` | Max open connections per device |
 | `DOH_BLOCK` | `yes` | Block encrypted-DNS bypass |
 | `DNS_LOGGING` | `yes` | Record which services each device contacts |
 | `BLOCKLIST_EXTRA` | *(empty)* | Extra blocklist URLs |
@@ -731,6 +735,21 @@ It creates two **simulated devices**: network namespaces running real WireGuard 
 - **Essential Eight:** app control, apt still working, `su` restriction, last-login tracking, backup restore test, a **real MFA login** with a live authenticator code (wrong code refused, key alone refused), auto-revert
 - **Control panel:** the Essential Eight screens driven with scripted key presses (`tests/panel-e8-test.sh`)
 
+### Attack simulation
+
+```bash
+sudo bash tests/run-attacks.sh
+```
+Plays three attackers against the live gateway (**58 attacks**) and checks each one is stopped:
+
+- **A compromised VPN device:** address spoofing inside the tunnel, port scan of the gateway, DNS-filter bypass (alternate ports, DoQ, HTTP/3, IPv6 DoH), reaching metadata, multicast and reserved ranges, IPv6 spam, DNS flood, connection-table exhaustion, SSH flooding and pre-login slot hogging, DNS tunnelling, and a revoked device trying to stay connected
+- **A malicious website:** DNS rebinding toward loopback, private ranges, `0.0.0.0` and the gateway
+- **An outside attacker:** SSH brute force from an untrusted address (it must get banned), plus a check that only the VPN port and SSH listen on the internet
+- **An intruder with the admin's login:** reading keys without sudo, password-less sudo, user namespaces, SUID core dumps, world-writable files, command injection via device names, domains and settings, and stopping unbound, fail2ban or Suricata (the health check must restart them)
+- **A poisoned supply chain:** a blocklist that tries to block security updates or phone alerts, and tampered backups that drop files into `sudoers.d` or plant symlinks
+
+Floods are small and go to TEST-NET addresses or the gateway itself; test bans are lifted and all temporary rules are removed afterwards. The DNS-tunnelling test sends one real phone alert.
+
 Test devices are named `testa`/`testb` and removed at the end. The test briefly toggles quarantine, VPN-only SSH and MFA, and restores them. The MFA test needs `apt install oathtool sshpass`. SSH login tests use the admin key at `/root/secbox-key/id_ed25519` (override with `SECBOX_TEST_KEY=/path`). When SSH MFA is on, they answer the code prompt automatically from the admin's authenticator secret. If no key is present, they are skipped with a note.
 
 ---
@@ -744,7 +763,7 @@ Test devices are named `testa`/`testb` and removed at the end. The test briefly 
 | `src/secbox-panel` | The control panel (whiptail) |
 | `src/secbox-e8` | The Essential Eight assessment engine |
 | `src/build.sh` | Embeds the tools into the single-file `secbox-install.sh` |
-| `tests/` | End-to-end and panel tests |
+| `tests/` | End-to-end, panel and attack-simulation tests |
 
 After editing anything in `src/`:
 ```bash
