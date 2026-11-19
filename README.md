@@ -49,14 +49,14 @@ Every device runs the free, official **WireGuard** app. All of its traffic is en
 |---|---|---|
 | **Confidentiality** | Snooping on public Wi-Fi, ISP tracking, stolen credentials | WireGuard (ChaCha20-Poly1305, Curve25519). Each device also gets a **pre-shared key**, a second layer against future "record now, decrypt later" quantum attacks. DNS is encrypted end to end (DNS-over-TLS to Quad9 and Cloudflare). SSH is key-only with post-quantum key exchange, and optional MFA. Backups are AES-256 encrypted. Devices can't see each other. |
 | **Integrity** | Tampering, spoofed DNS, a silent intruder | DNSSEC validation and DNS-rebinding protection. **Self-protection** detects planted SSH keys, cron jobs, startup services, SUID shells, rootkit hooks and rogue VPN peers, and repairs firewall or monitoring tampering. **AIDE** checks files daily, and **debsums** checks programs weekly. **auditd** rules are locked until reboot, and the system journal is **sealed** against editing. You get a phone alert on every login. |
-| **Availability** | Outages, brute force, DDoS, lost server | A health check runs every 15 minutes and repairs what it can. fail2ban uses escalating bans plus a repeat-offender jail. Security patches install automatically. The DNS cache keeps working through upstream outages. Encrypted backups are kept for 14 days, with a weekly **restore test**. |
+| **Availability** | Outages, brute force, DDoS, lost server | A health check runs every 15 minutes and repairs what it can. fail2ban uses escalating bans plus a repeat-offender jail. SSH is rate-limited for every address (VPN devices included), and each VPN device is capped at 4096 open connections, so one hacked device can't knock the others offline. Security patches install automatically. The DNS cache keeps working through upstream outages. Encrypted backups are kept for 14 days, with a weekly **restore test**. |
 
 ### Hardening applied
-- **Network:** a default-deny firewall where the only public port is the VPN. SSH is key-only, with no root login and modern ciphers only, and can be closed to the internet completely.
-- **System:** the kernel and network stack are hardened, AppArmor is enforced, core dumps are off and sudo is logged.
+- **Network:** a default-deny firewall where the only public port is the VPN. SSH is key-only, with no root login and modern ciphers only, and can be closed to the internet completely. Each address may open at most 6 SSH connections a minute and hold at most 3 unfinished logins.
+- **System:** the kernel and network stack are hardened, AppArmor is enforced, core dumps are off (including SUID core dumps; Ubuntu's crash reporter, apport, is disabled because it turns them back on) and sudo is logged.
 - **Execution:** nothing can run from `/tmp`, `/var/tmp`, `/dev/shm` or `/home`. Risky kernel modules are blocked, and module loading is locked after boot.
 - **Access:** `su` is limited to admins. Cron, `at` and the compilers are root-only. Unused default cloud logins are disabled.
-- **Devices:** VPN devices can't reach cloud-internal networks (such as the Vultr metadata service) and can't send spam on port 25.
+- **Devices:** VPN devices can't reach cloud-internal networks (such as the Vultr metadata service), multicast or reserved address ranges, and can't send spam on port 25.
 
 ### About the "scrambler"
 A VPN *is* the scrambler. Every packet is encrypted before it leaves the device, so the Wi-Fi or mobile network sees only random-looking data going to your server. SecBox uses **UDP port 443**, the port modern web traffic (HTTP/3) uses, so it gets through most hotel, airport, school and work networks.
@@ -264,6 +264,7 @@ SecBox sits in front of every connected device, so every byte a device sends to 
 - **Every service contacted:** each DNS lookup is recorded against the device, along with what was blocked
 - **Encrypted connections by server name** (TLS SNI), via Suricata
 - **New destinations** the device has never contacted before (an early sign of malware or a leak)
+- **DNS tunnelling:** 100+ random-looking look-ups under one domain in an hour (malware hiding stolen data or commands inside DNS) raises an alert
 
 ```bash
 sudo secbox traffic             # all devices: upload, download, peak hour, lookups, blocks, IPS events
@@ -448,6 +449,7 @@ Assessment data is kept in `/var/lib/secbox/e8/` (root-only) and included in not
 | **SSH login on …** / console login | Someone logged in | If it wasn't you: `sudo secbox ssh-vpn-only on`, check `sudo secbox events`, and check the Vultr account |
 | **TAMPER ALERT – modified/new …** | A protected file, startup entry, SUID program or account changed unexpectedly | If you made the change: `sudo secbox seal`. If not, treat it as an intrusion: see below. |
 | **CRITICAL: /etc/ld.so.preload** or **extra root (UID 0) account** | Classic rootkit or backdoor techniques | Treat as compromised: see below |
+| **possible DNS tunnelling from …** | A device made many random-looking look-ups under one domain, a common way for malware to sneak data out | Check the device for malware. Block the domain with `sudo secbox block <domain>`, or cut the device off with `sudo secbox quarantine <device>` |
 | **unknown VPN peer(s) … removed** | Someone injected a backdoor peer into the tunnel; it was removed | Investigate: `sudo secbox events`, `sudo secbox tamper-check` |
 | **firewall rules were changed outside SecBox – restored** | The firewall was modified and has been restored | Investigate the cause, as above |
 | **monitoring timer … re-enabled** | Someone switched off SecBox monitoring | Investigate |
@@ -459,6 +461,7 @@ Assessment data is kept in `/var/lib/secbox/e8/` (root-only) and included in not
 | **Upload anomaly** | A device sent much more data than usual | `sudo secbox traffic <device> 24`; `sudo secbox quarantine <device>` |
 | **backup restore test FAILED** / **Backup: FAILED** | Backups aren't restorable | `sudo secbox backup`, then `sudo secbox backup-test` |
 | **system programs modified** | Installed programs differ from Ubuntu's originals (debsums) | Check whether you installed anything manually; otherwise treat as compromised |
+| **protected domain not blocked: …** (in the log / blocklist-update output) | A blocklist tried to block a name SecBox needs (Ubuntu updates, its DNS upstreams, rule and list sources, the phone-alert server). It was skipped on purpose, so a bad or poisoned list can't cut the server off. | Nothing. If a list keeps doing this, remove that source from `BLOCKLIST_EXTRA` |
 | **blocklist update failed** | A list source didn't download; the previous list stays active | Usually temporary. `sudo secbox blocklist-update` shows which source failed. |
 
 **If you believe the server is compromised:**
@@ -510,7 +513,7 @@ sudo secbox restore                # newest (asks you to type RESTORE)
 sudo secbox restore <file>
 ```
 Restore is protected:
-- It refuses any backup containing files outside `/etc`.
+- It accepts only plain files and folders under the paths SecBox itself backs up (WireGuard, SecBox, DNS, firewall, SSH, fail2ban, audit and kernel settings). A backup containing anything else, such as files for `sudoers.d` or `cron.d`, symlinks or `..` paths, is refused.
 - It backs up the current state first.
 - It validates the SSH config before restarting SSH.
 - It runs the self-test afterwards.
@@ -574,7 +577,11 @@ Every hardening step can be adjusted. Run the installer again after editing sett
 |---|---|
 | Kernel module lock | `sudo secbox set MODULE_LOCK no`, then reboot |
 | SMTP block for devices | `sudo secbox set SMTP_BLOCK no` |
-| DoH/DoT bypass blocking | `sudo secbox set DOH_BLOCK no` |
+| DoH/DoT bypass blocking (all traffic to public resolvers) | `sudo secbox set DOH_BLOCK no` |
+| Connection cap per device | `sudo secbox set CT_LIMIT_PER_DEVICE 8192` (256–65536) |
+| DNS-rebinding protection | Remove the `private-address:` lines from `/etc/unbound/unbound.conf.d/secbox.conf`, then `sudo systemctl restart unbound` |
+| SSH unfinished-login limit | Change `PerSourceMaxStartups` in `/etc/ssh/sshd_config.d/00-secbox.conf`, then `sudo systemctl reload ssh` |
+| Apport crash reporter | `sudo sed -i 's/^enabled=0/enabled=1/' /etc/default/apport && sudo systemctl enable --now apport` (re-enables SUID core dumps) |
 | Per-device DNS logging | `sudo secbox set DNS_LOGGING no` |
 | Device isolation | `sudo secbox isolation off` (e.g. for casting or file sharing) |
 | SSH open to the internet | `sudo secbox ssh-vpn-only off` |
@@ -623,7 +630,7 @@ All commands run as `sudo secbox <command>`.
 |---|---|
 | `traffic [device] [hours]` | What each device sends out, and to where |
 | `quarantine <device>` / `release <device>` | Cut off or restore a device |
-| `flowguard` | Run the upload/leak monitor now (hourly automatically) |
+| `flowguard` | Run the upload/leak and DNS-tunnelling monitor now (hourly automatically) |
 
 **Monitoring**
 | Command | Does |
@@ -681,7 +688,7 @@ Set these in the SETTINGS block at the top of `secbox-install.sh`, or as environ
 | `UPLOAD_ALERT_MB` | `500` | Hourly upload alert threshold per device |
 | `AUTO_QUARANTINE` | `no` | Cut off a device automatically on suspicious upload or DNS tunnelling |
 | `CT_LIMIT_PER_DEVICE` | `4096` | Max open connections per device |
-| `DOH_BLOCK` | `yes` | Block encrypted-DNS bypass |
+| `DOH_BLOCK` | `yes` | Block DNS-filter bypass (DoH/DoT/DoQ and alternate-port DNS to public resolvers) |
 | `DNS_LOGGING` | `yes` | Record which services each device contacts |
 | `BLOCKLIST_EXTRA` | *(empty)* | Extra blocklist URLs |
 | `MODULE_LOCK` | `yes` | Lock kernel module loading after boot |
@@ -718,7 +725,7 @@ SecBox ships with an end-to-end test suite that runs against a live server:
 ```bash
 sudo bash tests/run-e2e.sh
 ```
-It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **125 checks** through the tunnels and removes everything afterwards:
+It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **127 checks** through the tunnels and removes everything afterwards:
 
 - **VPN:** tunnel, exit IP, IPv6 inside the tunnel, pre-shared keys
 - **DNS:** filtering (ads, Windows telemetry, threat intel), DNSSEC, Firefox/iCloud canaries, DoH hostnames
@@ -783,6 +790,7 @@ Ubuntu 25.10+ differs from 24.04 in ways the installer handles automatically:
 - A **wg-quick AppArmor profile** blocks ports below 1024. SecBox grants `net_bind_service` so the VPN can use 443.
 - **aide-common** is no longer pulled in by `aide`.
 - **OpenSSH 10** prints `sshd -T` keys in CamelCase.
+- **apport** sets `fs.suid_dumpable=2` when it starts, overriding sysctl. SecBox disables it.
 - **systemd 261** misreports forward-secure seals on rotated and per-user journal files. SecBox uses a single sealed system journal (`SplitMode=none`) and ignores only that known false positive.
 
 ---
@@ -796,6 +804,7 @@ SecBox protects your **connection** and your **server**, and gives you a clear p
 - **Antivirus/EDR:** Microsoft Defender is good on Windows.
 - **A password manager and MFA** on every important account, especially email, banking and Vultr.
 - **Phishing:** blocklists catch known-bad sites, not brand-new ones. Think before you click.
+- **DNS-tunnelling detection is a heuristic.** Slow or low-volume tunnels can stay under the threshold, and DNS-filter bypass blocking covers *known* public resolvers, not every private DoH server on the internet. Suricata and the upload guard are the backstops.
 - **The VPN server knows which sites your devices visit** (it has to, to route traffic). That's why it's *your* server.
 - **Someone with full control of your Vultr account** can bypass everything on the server. Protect that account with 2FA.
 - **Self-protection is tamper-*evident*, not tamper-*proof*.** A root attacker can eventually defeat any on-box check. SecBox makes that noisy (phone alerts, sealed logs, immutable audit rules) and removes the easy persistence routes. If the daily report stops, look.
