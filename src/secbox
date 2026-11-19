@@ -1,0 +1,1936 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  secbox — management tool for the SecBox hardened VPN security gateway
+#  Installed to /usr/local/sbin/secbox by secbox-install.sh
+#  Run "sudo secbox help" for commands.
+# =============================================================================
+set -euo pipefail
+umask 077
+
+# Paths (overridable only for testing)
+ETC_DIR="${SECBOX_ETC:-/etc/secbox}"
+ENV_FILE="$ETC_DIR/secbox.env"
+CLIENT_DIR="$ETC_DIR/clients"
+WG_DIR="${SECBOX_WG_DIR:-/etc/wireguard}"
+WG_CONF="$WG_DIR/wg0.conf"
+STATE_DIR="${SECBOX_STATE:-/var/lib/secbox}"
+BACKUP_DIR="${SECBOX_BACKUPS:-/var/backups/secbox}"
+NFT_CONF="${SECBOX_NFT_CONF:-/etc/nftables.conf}"
+UNBOUND_BLOCKLIST="${SECBOX_UNBOUND_BLOCKLIST:-/etc/unbound/secbox-blocklist.conf}"
+LOCK_FILE="${SECBOX_LOCK:-/run/secbox.lock}"
+SELF="/usr/local/sbin/secbox"
+
+CORE_SERVICES=(wg-quick@wg0 nftables unbound fail2ban auditd ssh chrony apparmor)
+
+# ----------------------------------------------------------------------------- helpers
+die()  { echo "secbox: error: $*" >&2; exit 1; }
+info() { echo "==> $*"; }
+warn() { echo "secbox: warning: $*" >&2; }
+
+need_root() { [[ $EUID -eq 0 ]] || die "run as root:  sudo secbox $*"; }
+
+load_env() {
+  [[ -r $ENV_FILE ]] || die "config $ENV_FILE not found — is SecBox installed?"
+  # shellcheck source=/dev/null
+  source "$ENV_FILE"
+  : "${WAN_IF:?}" "${SERVER_ENDPOINT:?}" "${WG_PORT:?}" "${SSH_PORT:?}"
+  : "${WG_NET4_PREFIX:=10.66.66}" "${WG_NET6_PREFIX:=fd42:42:42::}"
+  : "${SSH_PUBLIC:=yes}" "${CLIENT_ISOLATION:=yes}" "${NTFY_SERVER:=https://ntfy.sh}"
+  : "${NTFY_TOPIC:=}" "${ADMIN_USER:=secadmin}" "${BLOCKLIST_URLS:=}"
+  : "${PRIVACY_LEVEL:=standard}" "${BLOCKLIST_EXTRA:=}" "${IPS_MODE:=off}" "${DOH_BLOCK:=yes}"
+  : "${UPLOAD_ALERT_MB:=500}" "${AUTO_QUARANTINE:=no}" "${DNS_LOGGING:=yes}" "${QUARANTINE:=}"
+  : "${CT_LIMIT_PER_DEVICE:=4096}" "${MODULE_LOCK:=no}" "${SMTP_BLOCK:=yes}" "${SSH_MFA:=no}" "${REBOOT_TIME:=17:30}"
+  SERVICES=("${CORE_SERVICES[@]}")
+  [[ $IPS_MODE != off ]] && SERVICES+=(secbox-ips)
+  return 0
+}
+
+set_env() { # key value  (values are simple tokens only)
+  local key=$1 val=$2
+  [[ $val =~ ^[A-Za-z0-9._:/@+,-]*$ ]] || die "invalid value for $key"
+  if grep -q "^${key}=" "$ENV_FILE"; then
+    sed -i "s|^${key}=.*|${key}=\"${val}\"|" "$ENV_FILE"
+  else
+    echo "${key}=\"${val}\"" >>"$ENV_FILE"
+  fi
+}
+
+with_lock() { exec 9>"$LOCK_FILE"; flock -w 30 9 || die "another secbox command is running"; }
+
+valid_name() {
+  [[ ${1:-} =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "device name must be 1-32 chars: letters, numbers, - or _"
+}
+
+host() { hostname -s 2>/dev/null || echo secbox; }
+
+# Push alert to phone via ntfy (and always to the system log)
+notify() { # title priority tags message
+  local title=$1 prio=$2 tags=$3 msg=$4
+  logger -t secbox "ALERT[$prio] $title: $msg" 2>/dev/null || true
+  [[ -n ${NTFY_TOPIC:-} ]] || return 0
+  curl -fsS -m 10 --proto '=https' \
+    -H "Title: $title" -H "Priority: $prio" -H "Tags: $tags" \
+    --data-binary "$msg" "${NTFY_SERVER%/}/${NTFY_TOPIC}" >/dev/null 2>&1 \
+    || logger -t secbox "ntfy delivery failed" 2>/dev/null || true
+}
+
+wg_reload() {
+  if ip link show wg0 >/dev/null 2>&1; then
+    wg syncconf wg0 <(wg-quick strip wg0)
+  else
+    systemctl restart wg-quick@wg0
+  fi
+}
+
+peer_field() { # name field  -> value from wg0.conf peer block
+  awk -v n="$1" -v f="$2" '
+    $0 == "# BEGIN_PEER " n {inb=1; next}
+    $0 == "# END_PEER " n   {inb=0}
+    inb && $1 == f { sub(/^[^=]*=[ \t]*/, ""); print; exit }' "$WG_CONF"
+}
+
+next_free_octet() {
+  local used o
+  used=$(grep -hoE "^Address = ${WG_NET4_PREFIX//./\\.}\.[0-9]+" "$CLIENT_DIR"/*.conf 2>/dev/null \
+         | awk -F. '{print $NF}' || true)
+  for o in $(seq 2 254); do
+    grep -qx "$o" <<<"$used" || { echo "$o"; return 0; }
+  done
+  die "no free VPN addresses left (253 devices max)"
+}
+
+human_age() { # seconds -> "5m ago"
+  local s=$1
+  if   (( s < 120 ));   then echo "${s}s ago"
+  elif (( s < 7200 ));  then echo "$((s/60))m ago"
+  elif (( s < 172800 ));then echo "$((s/3600))h ago"
+  else echo "$((s/86400))d ago"; fi
+}
+
+# ----------------------------------------------------------------------------- devices
+cmd_add() {
+  need_root add; load_env
+  local name=${1:-}; valid_name "$name"; shift || true
+  local quiet=no; [[ ${1:-} == --quiet ]] && quiet=yes
+  with_lock
+  [[ -e $CLIENT_DIR/$name.conf ]] && die "device '$name' already exists (use: secbox show $name)"
+
+  local oct priv pub psk server_pub
+  oct=$(next_free_octet)
+  priv=$(wg genkey); pub=$(wg pubkey <<<"$priv"); psk=$(wg genpsk)
+  server_pub=$(<"$WG_DIR/server.pub")
+
+  cat >>"$WG_CONF" <<EOF
+
+# BEGIN_PEER $name
+[Peer]
+PublicKey = $pub
+PresharedKey = $psk
+AllowedIPs = ${WG_NET4_PREFIX}.${oct}/32, ${WG_NET6_PREFIX}${oct}/128
+# END_PEER $name
+EOF
+
+  cat >"$CLIENT_DIR/$name.conf" <<EOF
+# SecBox device profile: $name   (created $(date -u '+%F %T UTC'))
+[Interface]
+PrivateKey = $priv
+Address = ${WG_NET4_PREFIX}.${oct}/32, ${WG_NET6_PREFIX}${oct}/128
+DNS = ${WG_NET4_PREFIX}.1, ${WG_NET6_PREFIX}1
+
+[Peer]
+PublicKey = $server_pub
+PresharedKey = $psk
+Endpoint = ${SERVER_ENDPOINT}:${WG_PORT}
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+EOF
+  chmod 600 "$CLIENT_DIR/$name.conf"
+  wg_reload
+  logger -t secbox "device added: $name (${WG_NET4_PREFIX}.${oct})" || true
+
+  [[ $quiet == yes ]] && { echo "added $name"; return 0; }
+  info "Device '$name' added  (VPN address ${WG_NET4_PREFIX}.${oct})"
+  echo
+  echo "PHONE / TABLET: open the WireGuard app -> + -> Scan from QR code:"
+  qrencode -t ansiutf8 <"$CLIENT_DIR/$name.conf"
+  echo
+  echo "COMPUTER / ROUTER: run  sudo secbox show $name  and save the text as ${name}.conf,"
+  echo "then in WireGuard choose 'Import tunnel(s) from file'."
+  echo
+  echo "After importing, you can delete the device key from this server:  sudo secbox forget-key $name"
+}
+
+cmd_show() {
+  need_root show; load_env
+  local name=${1:-}; valid_name "$name"
+  [[ -f $CLIENT_DIR/$name.conf ]] || die "no device named '$name'"
+  cat "$CLIENT_DIR/$name.conf"
+}
+
+cmd_qr() {
+  need_root qr; load_env
+  local name=${1:-}; valid_name "$name"
+  [[ -f $CLIENT_DIR/$name.conf ]] || die "no device named '$name'"
+  grep -q '^PrivateKey = <removed' "$CLIENT_DIR/$name.conf" && die "key for '$name' was removed from the server; remove and re-add the device"
+  if [[ ${2:-} == --png ]]; then
+    local out="/home/$ADMIN_USER/${name}-qr.png"
+    qrencode -o "$out" -s 8 <"$CLIENT_DIR/$name.conf"
+    chown "$ADMIN_USER:" "$out"; chmod 600 "$out"
+    echo "saved $out  (download it, scan it, then delete it)"
+  else
+    qrencode -t ansiutf8 <"$CLIENT_DIR/$name.conf"
+  fi
+}
+
+cmd_export() {
+  need_root export; load_env
+  local name=${1:-}; valid_name "$name"
+  [[ -f $CLIENT_DIR/$name.conf ]] || die "no device named '$name'"
+  local out="/home/$ADMIN_USER/${name}.conf"
+  install -m 600 -o "$ADMIN_USER" -g "$ADMIN_USER" "$CLIENT_DIR/$name.conf" "$out"
+  echo "copied to $out"
+  echo "download from your computer with:  scp -P $SSH_PORT $ADMIN_USER@$SERVER_ENDPOINT:${name}.conf ."
+  echo "then delete the copy on the server: rm ~/${name}.conf"
+}
+
+cmd_forget_key() {
+  need_root forget-key; load_env
+  local name=${1:-}; valid_name "$name"
+  [[ -f $CLIENT_DIR/$name.conf ]] || die "no device named '$name'"
+  with_lock
+  sed -i 's|^PrivateKey = .*|PrivateKey = <removed — key exists only on the device>|' "$CLIENT_DIR/$name.conf"
+  info "Private key for '$name' wiped from the server. The device keeps working."
+}
+
+cmd_remove() {
+  need_root remove; load_env
+  local name=${1:-}; valid_name "$name"
+  with_lock
+  grep -qx "# BEGIN_PEER $name" "$WG_CONF" || die "no device named '$name'"
+  sed -i "/^# BEGIN_PEER ${name}\$/,/^# END_PEER ${name}\$/d" "$WG_CONF"
+  # tidy runs of blank lines
+  cat -s "$WG_CONF" >"$WG_CONF.tmp" && cat "$WG_CONF.tmp" >"$WG_CONF" && rm -f "$WG_CONF.tmp"
+  [[ -f $CLIENT_DIR/$name.conf ]] && shred -u "$CLIENT_DIR/$name.conf" 2>/dev/null || rm -f "$CLIENT_DIR/$name.conf"
+  wg_reload
+  logger -t secbox "device removed: $name" || true
+  info "Device '$name' removed and its access revoked immediately."
+}
+
+cmd_list() {
+  need_root list; load_env
+  local now hs f name pub addr ts seen rx tx
+  now=$(date +%s)
+  declare -A HS RX TX
+  if ip link show wg0 >/dev/null 2>&1; then
+    while read -r pub ts; do HS[$pub]=$ts; done < <(wg show wg0 latest-handshakes)
+    while read -r pub rx tx; do RX[$pub]=$rx; TX[$pub]=$tx; done < <(wg show wg0 transfer)
+  fi
+  printf '%-20s %-16s %-14s %10s %10s\n' DEVICE "VPN IP" "LAST SEEN" "DOWN" "UP"
+  shopt -s nullglob
+  for f in "$CLIENT_DIR"/*.conf; do
+    name=$(basename "$f" .conf)
+    pub=$(peer_field "$name" PublicKey)
+    addr=$(awk -F'[ =,/]+' '/^Address/{print $2; exit}' "$f")
+    pub=${pub:-none}
+    hs=${HS[$pub]:-0}
+    if (( hs > 0 )); then seen=$(human_age $((now - hs))); else seen="never"; fi
+    printf '%-20s %-16s %-14s %10s %10s\n' "$name" "$addr" "$seen" \
+      "$(numfmt --to=iec "${TX[$pub]:-0}")" "$(numfmt --to=iec "${RX[$pub]:-0}")"
+  done
+}
+
+# ----------------------------------------------------------------------------- firewall
+dev_ip4() { awk -F'[ =,/]+' '/^Address/{print $2; exit}' "$CLIENT_DIR/$1.conf" 2>/dev/null; }
+dev_ip6() { awk -F'[ =,/]+' '/^Address/{print $4; exit}' "$CLIENT_DIR/$1.conf" 2>/dev/null; }
+vpn_side() { # src dest -> whichever address belongs to a VPN device
+  if [[ $1 == "${WG_NET4_PREFIX}."* || $1 == "${WG_NET6_PREFIX}"* ]]; then echo "$1"; else echo "$2"; fi
+}
+ip_to_dev() { # VPN IP -> device name
+  local f; for f in "$CLIENT_DIR"/*.conf; do
+    [[ -e $f ]] || continue
+    grep -qE "^Address = .*\b${1//./\\.}/" "$f" && { basename "$f" .conf; return 0; }
+  done; echo "unknown($1)"
+}
+
+DOH4="1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2, 1.1.1.3, 1.0.0.3, 8.8.8.8, 8.8.4.4, 9.9.9.9, 149.112.112.112, 9.9.9.10, 149.112.112.10, 9.9.9.11, 149.112.112.11, 208.67.222.222, 208.67.220.220, 208.67.222.123, 208.67.220.123, 94.140.14.14, 94.140.15.15, 94.140.14.140, 94.140.14.141, 76.76.2.0/24, 76.76.10.0/24, 45.90.28.0/24, 45.90.30.0/24, 185.228.168.9, 185.228.169.9, 185.228.168.168, 185.228.169.168, 194.242.2.2, 194.242.2.3, 194.242.2.4, 194.242.2.9, 86.54.11.1, 86.54.11.100"
+DOH6="2606:4700:4700::1111, 2606:4700:4700::1001, 2606:4700:4700::1112, 2606:4700:4700::1002, 2606:4700:4700::1113, 2606:4700:4700::1003, 2001:4860:4860::8888, 2001:4860:4860::8844, 2620:fe::fe, 2620:fe::9, 2620:fe::10, 2620:fe::11, 2620:119:35::35, 2620:119:53::53, 2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff, 2a07:a8c0::/32, 2a07:a8c1::/32, 2a0d:2a00:1::, 2a0d:2a00:2::, 2a07:e340::2, 2a07:e340::3, 2a07:e340::4"
+
+render_firewall() {
+  local ssh_rules="" iso_rule="" q4="" q6="" d ip doh_rules="" ips_chain=""
+  for d in ${QUARANTINE//,/ }; do
+    ip=$(dev_ip4 "$d"); [[ -n $ip ]] && q4+="${q4:+, }$ip"
+    ip=$(dev_ip6 "$d"); [[ -n $ip ]] && q6+="${q6:+, }$ip"
+  done
+  if [[ $DOH_BLOCK == yes ]]; then
+    doh_rules="
+    # Block DNS-filter bypass via public resolvers: DoH/DoT/DoQ and plain DNS on alternate
+    # ports (e.g. OpenDNS 5353, Quad9 9953) — devices may not talk to these addresses at all
+    iifname \"wg0\" ip daddr @doh4 drop
+    iifname \"wg0\" ip6 daddr @doh6 drop"
+  fi
+  if [[ $IPS_MODE != off && ${1:-} != --no-ips ]]; then
+    ips_chain="
+  # Inline intrusion prevention: every packet to/from VPN devices is inspected by Suricata.
+  # 'bypass' = fail-open: if the IPS is down, traffic keeps flowing (no outage).
+  chain ips_inline {
+    type filter hook forward priority 10; policy accept;
+    iifname \"wg0\" queue flags bypass to 0
+    oifname \"wg0\" queue flags bypass to 0
+  }
+"
+  fi
+  if [[ $SSH_PUBLIC == yes ]]; then
+    ssh_rules="
+    # SSH from the internet: rate-limited above, then allowed (fail2ban bans repeat offenders)
+    iifname \"${WAN_IF}\" tcp dport ${SSH_PORT} accept"
+  else
+    ssh_rules="
+    # SSH from the internet is CLOSED (VPN-only mode). Reopen: sudo secbox ssh-vpn-only off"
+  fi
+  local smtp_rule="    # outbound mail (SMTP 25) allowed for devices"
+  [[ ${SMTP_BLOCK:-yes} == yes ]] && smtp_rule='    # No direct SMTP (port 25): an infected device cannot send spam from this server'"'"'s IP
+    iifname "wg0" tcp dport 25 drop'
+  if [[ $CLIENT_ISOLATION != yes ]]; then
+    iso_rule="iifname \"wg0\" oifname \"wg0\" accept comment \"device-to-device allowed\""
+  else
+    iso_rule="# device isolation ON: VPN devices cannot reach each other"
+  fi
+
+  cat <<EOF
+#!/usr/sbin/nft -f
+# =====================================================================
+#  SecBox firewall — generated by 'secbox firewall'. Do not edit by hand;
+#  change /etc/secbox/secbox.env and re-run: sudo secbox firewall
+#  Only the 'inet secbox' table is replaced, so fail2ban's table survives.
+# =====================================================================
+table inet secbox
+delete table inet secbox
+
+table inet secbox {
+  set ssh_rate4 { type ipv4_addr; flags dynamic,timeout; timeout 1m; }
+  set ssh_rate6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; }
+  set ct_dev4 { type ipv4_addr; size 65535; flags dynamic; }
+  set ct_dev6 { type ipv6_addr; size 65535; flags dynamic; }
+
+  set quarantine4 {
+    type ipv4_addr;${q4:+
+    elements = { $q4 \}}
+  }
+  set quarantine6 {
+    type ipv6_addr;${q6:+
+    elements = { $q6 \}}
+  }
+  set doh4 {
+    type ipv4_addr; flags interval;
+    elements = { ${DOH4} }
+  }
+  set doh6 {
+    type ipv6_addr; flags interval;
+    elements = { ${DOH6} }
+  }
+
+  set private4 {
+    type ipv4_addr; flags interval;
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24,
+                 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }
+  }
+
+  chain input {
+    type filter hook input priority filter; policy drop;
+
+    ct state invalid drop
+    ct state established,related accept
+    iif "lo" accept
+
+    # essential ICMP only, ping rate-limited
+    meta l4proto icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+    meta l4proto icmp icmp type echo-request limit rate 5/second accept
+    meta l4proto ipv6-icmp icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+    meta l4proto ipv6-icmp icmpv6 type echo-request limit rate 5/second accept
+
+    # DHCP / DHCPv6 replies from Vultr
+    udp sport 67 udp dport 68 accept
+    udp sport 547 udp dport 546 accept
+
+    # The encrypted VPN tunnel — the only public service
+    iifname "${WAN_IF}" udp dport ${WG_PORT} accept
+
+    # Services for VPN devices only: filtered DNS + admin SSH
+    iifname "wg0" meta l4proto { tcp, udp } th dport 53 accept
+    # SSH: per-address rate limit for everyone - internet AND VPN devices (a compromised
+    # device must not be able to flood or brute-force the admin port; VPN IPs skip fail2ban)
+    meta nfproto ipv4 tcp dport ${SSH_PORT} ct state new add @ssh_rate4 { ip saddr limit rate over 6/minute burst 6 packets } drop
+    meta nfproto ipv6 tcp dport ${SSH_PORT} ct state new add @ssh_rate6 { ip6 saddr limit rate over 6/minute burst 6 packets } drop
+    iifname "wg0" tcp dport ${SSH_PORT} accept
+${ssh_rules}
+
+    limit rate 10/minute log prefix "secbox-drop-in: " level info
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+
+    tcp flags syn tcp option maxseg size set rt mtu
+
+    # Quarantined devices: all internet traffic cut, including existing connections
+    iifname "wg0" ip saddr @quarantine4 drop
+    iifname "wg0" ip6 saddr @quarantine6 drop
+    oifname "wg0" ip daddr @quarantine4 drop
+    oifname "wg0" ip6 daddr @quarantine6 drop
+
+    ct state invalid drop
+    ct state established,related accept
+
+    # Force every device to use SecBox's filtered DNS (stops leaks and bypass)
+    iifname "wg0" meta l4proto { tcp, udp } th dport { 53, 853 } drop
+${doh_rules}
+
+    ${iso_rule}
+
+    # Devices may not reach private/cloud-internal networks (e.g. Vultr metadata)
+    iifname "wg0" ip daddr @private4 drop
+    iifname "wg0" ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } drop
+
+${smtp_rule}
+    # Devices -> internet
+    iifname "wg0" oifname "${WAN_IF}" accept
+
+    limit rate 10/minute log prefix "secbox-drop-fwd: " level info
+  }
+
+  chain output {
+    type filter hook output priority filter; policy accept;
+  }
+
+  # One device may hold at most ${CT_LIMIT_PER_DEVICE} open connections, so a hacked device cannot
+  # fill the server's connection table and knock every other device offline. (Counted at
+  # postrouting, i.e. after the inline IPS verdict: connections still waiting in the IPS
+  # queue are not yet confirmed and would otherwise be missed by the counter.)
+  chain ctlimit {
+    type filter hook postrouting priority filter; policy accept;
+    iifname "wg0" ct state new add @ct_dev4 { ip saddr ct count over ${CT_LIMIT_PER_DEVICE} } drop
+    iifname "wg0" ct state new add @ct_dev6 { ip6 saddr ct count over ${CT_LIMIT_PER_DEVICE} } drop
+  }
+${ips_chain}
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    oifname "${WAN_IF}" ip saddr ${WG_NET4_PREFIX}.0/24 masquerade
+    oifname "${WAN_IF}" ip6 saddr ${WG_NET6_PREFIX}/64 masquerade
+  }
+}
+EOF
+}
+
+cmd_firewall() {
+  need_root firewall; load_env
+  local tmp; tmp=$(mktemp)
+  render_firewall >"$tmp"
+  if ! nft -c -f "$tmp" 2>/dev/null; then
+    if [[ $IPS_MODE != off ]]; then
+      warn "inline IPS hook unavailable (kernel queue module?); applying firewall WITHOUT the IPS chain"
+      modprobe nft_queue 2>/dev/null || true
+      render_firewall >"$tmp"
+      nft -c -f "$tmp" 2>/dev/null || render_firewall --no-ips >"$tmp"
+    fi
+    nft -c -f "$tmp" || { rm -f "$tmp"; die "generated firewall failed validation; nothing changed"; }
+  fi
+  install -m 600 "$tmp" "$NFT_CONF"; rm -f "$tmp"
+  nft -f "$NFT_CONF"
+  fw_seal
+  systemctl enable nftables >/dev/null 2>&1 || true
+  [[ ${1:-} == --quiet ]] || info "Firewall applied (SSH from internet: $SSH_PUBLIC, device isolation: $CLIENT_ISOLATION)"
+}
+
+cmd_ssh_vpn_only() {
+  need_root ssh-vpn-only; load_env
+  case ${1:-} in
+    on)
+      set_env SSH_PUBLIC no; load_env; cmd_firewall --quiet
+      systemctl stop secbox-ssh-revert.timer >/dev/null 2>&1 || true
+      systemd-run --quiet --unit=secbox-ssh-revert --on-active=10min "$SELF" ssh-vpn-only off
+      cat <<EOF
+==> SSH is now reachable ONLY through the VPN.
+    SAFETY NET: it will automatically re-open in 10 minutes unless you confirm.
+    1. Connect a device to the VPN.
+    2. Open a NEW terminal and run:  ssh -p $SSH_PORT $ADMIN_USER@${WG_NET4_PREFIX}.1
+    3. If that works, run:           sudo secbox ssh-vpn-only confirm
+EOF
+      ;;
+    confirm)
+      systemctl stop secbox-ssh-revert.timer >/dev/null 2>&1 || true
+      info "Confirmed. SSH stays VPN-only. Emergency access: Vultr web console."
+      ;;
+    off)
+      systemctl stop secbox-ssh-revert.timer >/dev/null 2>&1 || true
+      set_env SSH_PUBLIC yes; load_env; cmd_firewall --quiet
+      info "SSH re-opened to the internet (key-only, rate-limited, fail2ban protected)."
+      ;;
+    *) die "usage: secbox ssh-vpn-only on|confirm|off" ;;
+  esac
+}
+
+cmd_isolation() {
+  need_root isolation; load_env
+  case ${1:-} in
+    on)  set_env CLIENT_ISOLATION yes ;;
+    off) set_env CLIENT_ISOLATION no ;;
+    *)   die "usage: secbox isolation on|off" ;;
+  esac
+  load_env; cmd_firewall
+}
+
+# ----------------------------------------------------------------------------- DNS filtering
+# hagezi lists live under wildcard/<name>-onlydomains.txt (the old domains/<name>.txt paths now 404)
+HZ="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard"
+hz() { echo "$HZ/$1-onlydomains.txt"; }
+# URLhaus retired its hostfile (HTTP 410); hagezi TIF mini (threat-intel feeds incl. URLhaus) replaces it on 2 GB+ levels
+SB_BASE="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+NATIVE="native.winoffice native.apple native.samsung native.xiaomi native.amazon native.tiktok native.lgwebos native.roku native.huawei native.oppo-realme native.vivo"
+blocklist_urls() {
+  local n urls
+  case $PRIVACY_LEVEL in
+    standard) urls="$SB_BASE" ;;
+    strict)   urls="$SB_BASE $(hz tif.mini) $(hz pro) $(hz doh)"; for n in $NATIVE; do urls+=" $(hz "$n")"; done ;;
+    max)      urls="$SB_BASE $(hz tif.mini) $(hz pro.plus) $(hz doh-vpn-proxy-bypass) $(hz doh)"; for n in $NATIVE; do urls+=" $(hz "$n")"; done ;;
+    custom)   urls="$BLOCKLIST_URLS" ;;
+    *)        urls="$SB_BASE" ;;
+  esac
+  echo "$urls $BLOCKLIST_EXTRA"
+}
+
+protected_domains() { # names SecBox itself depends on; never blocked
+  printf '%s\n' archive.ubuntu.com security.ubuntu.com ports.ubuntu.com esm.ubuntu.com \
+    changelogs.ubuntu.com ntp.ubuntu.com motd.ubuntu.com api.snapcraft.io \
+    dns.quad9.net security.cloudflare-dns.com rules.emergingthreats.net openinfosecfoundation.org
+  sed -E 's#^[a-z]+://##; s#[/:].*##' <<<"${NTFY_SERVER:-https://ntfy.sh}"
+  local u; for u in $(blocklist_urls); do sed -E 's#^[a-z]+://##; s#[/:].*##' <<<"$u"; done
+}
+
+cmd_blocklist_update() {
+  need_root blocklist-update; load_env
+  local tmpd raw domains new count u failed=0
+  tmpd=$(mktemp -d); raw="$tmpd/raw"; domains="$tmpd/domains"; new="$tmpd/blocklist.conf"
+  : >"$raw"
+  local before n
+  for u in $(blocklist_urls); do
+    before=$(wc -l <"$raw")
+    if ! curl -fsSL --max-time 180 --proto '=https' "$u" >>"$raw"; then
+      warn "download failed: $u"; failed=$((failed+1))
+    else
+      n=$(( $(wc -l <"$raw") - before )); [[ ${1:-} == --quiet ]] || echo "  ok  $n lines  $u"
+    fi
+    echo >>"$raw"
+  done
+  [[ -f $ETC_DIR/blocklist-custom.txt ]] && cat "$ETC_DIR/blocklist-custom.txt" >>"$raw"
+
+  awk '{
+      sub(/#.*/, ""); sub(/\r$/, "")
+      if (NF == 0) next
+      d = ""
+      if (NF >= 2 && ($1 == "0.0.0.0" || $1 == "127.0.0.1" || $1 == "::" || $1 == "::1")) d = $2
+      else if (NF == 1) d = $1
+      d = tolower(d); sub(/\.$/, "", d)
+      if (d ~ /^[0-9.]+$/) next
+      if (d == "localhost" || d == "localhost.localdomain" || d == "local" || d == "broadcasthost") next
+      if (d ~ /^[a-z0-9-]+(\.[a-z0-9-]+)+$/ && length(d) <= 253) print d
+    }' "$raw" | sort -u >"$domains"
+
+  if [[ -s $ETC_DIR/allowlist.txt ]]; then
+    grep -vxFf <(sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$ETC_DIR/allowlist.txt" | tr 'A-Z' 'a-z') \
+      "$domains" >"$domains.allowed" || true
+    mv "$domains.allowed" "$domains"
+  fi
+
+  local prot; prot=$(protected_domains | tr '\n' ' ')
+  awk -v prot="$prot" 'BEGIN { n=split(prot, P, " ") }
+       { for (i=1;i<=n;i++) if (P[i]==$1 || substr(P[i], length(P[i])-length($1)) == "." $1) { dropped[$1]=1; next } print }
+       END { for (d in dropped) print "protected domain not blocked: " d > "/dev/stderr" }' \
+    "$domains" >"$domains.prot" 2>"$tmpd/prot.log" || true
+  mv "$domains.prot" "$domains"
+  [[ -s $tmpd/prot.log && ${1:-} != --quiet ]] && sed 's/^/  /' "$tmpd/prot.log"
+  [[ -s $tmpd/prot.log ]] && logger -t secbox "blocklist: $(tr '\n' ';' <"$tmpd/prot.log")" || true
+
+  count=$(wc -l <"$domains")
+  if (( count < 1000 )) && [[ -n $(blocklist_urls) ]]; then
+    rm -rf "$tmpd"
+    notify "SecBox $(host): blocklist update failed" default "warning" "Only $count domains fetched; keeping the previous list."
+    die "blocklist too small ($count); keeping previous list"
+  fi
+
+  { echo "# SecBox DNS blocklist — generated $(date -u '+%F %T UTC') — $count domains"
+    echo "server:"
+    awk '{printf "  local-zone: \"%s.\" always_nxdomain\n", $1}' "$domains"
+  } >"$new"
+
+  [[ -f $UNBOUND_BLOCKLIST ]] && cp -p "$UNBOUND_BLOCKLIST" "$UNBOUND_BLOCKLIST.bak"
+  install -m 644 "$new" "$UNBOUND_BLOCKLIST"
+  if ! unbound-checkconf >/dev/null 2>&1; then
+    warn "new blocklist rejected by unbound-checkconf; restoring previous"
+    [[ -f $UNBOUND_BLOCKLIST.bak ]] && mv "$UNBOUND_BLOCKLIST.bak" "$UNBOUND_BLOCKLIST"
+    rm -rf "$tmpd"; return 1
+  fi
+  systemctl restart unbound
+  sleep 2
+  if ! systemctl is-active --quiet unbound; then
+    warn "unbound failed with new list; restoring previous"
+    [[ -f $UNBOUND_BLOCKLIST.bak ]] && mv "$UNBOUND_BLOCKLIST.bak" "$UNBOUND_BLOCKLIST"
+    systemctl restart unbound
+    rm -rf "$tmpd"; return 1
+  fi
+  rm -rf "$tmpd"
+  echo "$count" >"$STATE_DIR/blocklist-count"
+  (( failed > 0 )) && notify "SecBox $(host): $failed blocklist source(s) failed" low "warning" "Run: sudo secbox blocklist-update  to see which. Other lists are still active ($count domains)."
+  [[ ${1:-} == --quiet ]] || info "DNS blocklist active (level: $PRIVACY_LEVEL): $count malicious/ad/tracker/telemetry domains blocked ($failed source(s) failed)"
+}
+
+cmd_allow() {
+  need_root allow; load_env
+  local d=${1:-}; [[ $d =~ ^[A-Za-z0-9.-]+$ ]] || die "usage: secbox allow example.com"
+  echo "${d,,}" >>"$ETC_DIR/allowlist.txt"
+  cmd_blocklist_update
+}
+
+cmd_block() {
+  need_root block; load_env
+  local d=${1:-}; [[ $d =~ ^[A-Za-z0-9.-]+$ ]] || die "usage: secbox block example.com"
+  echo "${d,,}" >>"$ETC_DIR/blocklist-custom.txt"
+  cmd_blocklist_update
+}
+
+# ----------------------------------------------------------------------------- integrity (AIDE)
+aide_check() { # prints summary, returns 0 clean / 1 changes / 2 error / 3 no baseline
+  [[ -f /var/lib/aide/aide.db ]] || return 3
+  local rc=0
+  nice -n 15 aide --config /etc/aide/aide.conf --check >"$STATE_DIR/aide-last.txt" 2>&1 || rc=$?
+  if (( rc == 0 )); then return 0; fi
+  if (( rc >= 1 && rc <= 7 )); then
+    grep -E '^ *(Total number of entries|Added entries|Removed entries|Changed entries)' "$STATE_DIR/aide-last.txt" \
+      | sed 's/^ *//' | head -4
+    return 1
+  fi
+  return 2
+}
+
+cmd_aide_report() { need_root aide-report; less -R "$STATE_DIR/aide-last.txt" 2>/dev/null || cat "$STATE_DIR/aide-last.txt"; }
+
+cmd_aide_accept() {
+  need_root aide-accept
+  info "Re-baselining file integrity database (takes a few minutes)..."
+  nice -n 10 aide --config /etc/aide/aide.conf --update >/dev/null 2>&1 || true
+  [[ -f /var/lib/aide/aide.db.new ]] || die "aide --update did not produce a new database"
+  mv /var/lib/aide/aide.db.new /var/lib/aide/aide.db
+  info "Current system state accepted as the new trusted baseline."
+}
+
+# ----------------------------------------------------------------------------- backups
+BACKUP_PATHS=(etc/wireguard etc/secbox etc/unbound/unbound.conf.d etc/nftables.conf etc/ssh/sshd_config.d
+              etc/fail2ban/jail.local etc/audit/rules.d etc/sysctl.d/99-secbox.conf)
+
+# A backup may only contain plain files/directories under the paths SecBox backs up:
+# no symlinks/hardlinks/devices, no '..', nothing else in /etc (e.g. sudoers.d, cron.d)
+backup_paths_ok() { # tarball
+  local listing; listing=$(tar -tvzf "$1" 2>/dev/null) || return 1
+  awk '{ print substr($1,1,1) }' <<<"$listing" | has -v '^[-d]$' && return 1
+  local p ok b
+  while IFS= read -r p; do
+    [[ $p == *..* ]] && return 1
+    ok=no
+    for b in "${BACKUP_PATHS[@]}"; do [[ ${p%/} == "$b" || $p == "$b"/* || "$b" == "${p%/}"/* ]] && { ok=yes; break; }; done
+    [[ $ok == yes ]] || return 1
+  done < <(tar -tzf "$1")
+  return 0
+}
+
+cmd_backup() {
+  need_root backup; load_env
+  install -d -m 700 "$BACKUP_DIR"
+  [[ -s $ETC_DIR/backup.key ]] || { warn "backup key $ETC_DIR/backup.key missing"; return 1; }
+  local f p paths=()
+  f="$BACKUP_DIR/secbox-$(host)-$(date -u +%Y%m%dT%H%M%SZ).tar.gz.gpg"
+  for p in "${BACKUP_PATHS[@]}"; do
+    [[ -e /$p ]] && paths+=("$p")
+  done
+  if ! tar -C / --exclude=etc/secbox/backup.key -czf - "${paths[@]}" 2>/dev/null \
+    | gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-file "$ETC_DIR/backup.key" \
+          --symmetric --cipher-algo AES256 -o "$f"; then
+    rm -f "$f"; warn "backup failed"; return 1
+  fi
+  [[ -s $f ]] || { warn "backup is empty"; return 1; }
+  chmod 600 "$f"
+  # keep newest 14
+  ls -1t "$BACKUP_DIR"/secbox-*.gpg 2>/dev/null | tail -n +15 | xargs -r rm -f
+  if [[ ${1:-} == --export ]]; then
+    install -m 600 -o "$ADMIN_USER" -g "$ADMIN_USER" "$f" "/home/$ADMIN_USER/"
+    echo "exported to /home/$ADMIN_USER/$(basename "$f")"
+    echo "download: scp -P $SSH_PORT $ADMIN_USER@$SERVER_ENDPOINT:$(basename "$f") ."
+  else
+    [[ ${1:-} == --quiet ]] || info "Encrypted backup written: $f"
+  fi
+}
+
+# ----------------------------------------------------------------------------- self-protection
+# SecBox watches itself: an intruder who gets in typically adds an SSH key, a cron job or
+# startup unit, a SUID shell, an LD_PRELOAD rootkit, a rogue VPN peer, opens the firewall,
+# or silences monitoring. Each of these is detected (and where safe, reverted) every
+# 15 minutes by the health check, with a phone alert.
+SEAL_FILE="$STATE_DIR/seal.manifest"
+FW_SEAL="$STATE_DIR/firewall.sha256"
+JOURNAL_KEY="$ETC_DIR/journal-verify.key"
+MODLOCK_PRELOAD="wireguard veth nf_conntrack_netlink nfnetlink_queue nft_queue nft_ct nft_limit nft_log nft_masq
+  nft_chain_nat nft_reject_inet nft_compat nft_fib_inet nft_set_hash nft_set_rbtree nft_set_bitmap nft_numgen
+  nft_quota nft_connlimit xt_LOG xt_limit xt_conntrack xt_addrtype xt_multiport nf_log_syslog tcp_bbr sch_fq"
+
+seal_paths() { # files whose unexpected change means tampering
+  local p
+  for p in /usr/local/sbin/secbox /usr/local/sbin/secbox-panel /usr/local/sbin/secbox-e8 /usr/local/sbin/secbox-login-alert \
+           /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/sudoers /etc/sudoers.d/* \
+           /etc/pam.d/sshd /etc/pam.d/login /etc/pam.d/sudo /etc/pam.d/su /etc/pam.d/common-* \
+           /etc/passwd /etc/group /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys \
+           /etc/crontab /etc/cron.d/* /etc/cron.allow /etc/at.allow /var/spool/cron/crontabs/* \
+           /etc/unbound/unbound.conf.d/*.conf /etc/unbound/secbox-policy.conf /etc/fail2ban/jail.local \
+           /etc/audit/rules.d/*.rules /etc/audit/auditd.conf /etc/sysctl.d/*.conf /etc/modprobe.d/secbox*.conf \
+           /etc/apparmor.d/wg-quick /etc/resolv.conf /etc/wireguard/server.key \
+           /etc/ld.so.preload /etc/environment /etc/profile.d/*.sh /etc/bash.bashrc /root/.bashrc /root/.profile; do
+    [[ -f $p ]] && echo "$p"
+  done
+  return 0
+}
+
+seal_state() { # F=file hash  U=startup entry  S=SUID/SGID program  Z=UID-0 account
+  local p
+  while read -r p; do echo "F $(sha256sum "$p" | cut -c1-64) $p"; done < <(seal_paths | sort -u)
+  find /etc/systemd/system /etc/init.d -xdev \( -type f -o -type l \) 2>/dev/null | grep -v '/secbox-postboot-check' | sort | sed 's/^/U - /'
+  nice -n 15 find / -xdev \( -path /proc -o -path /sys -o -path /run -o -path /tmp -o -path /var/tmp -o -path /dev \) -prune \
+    -o -type f -perm /6000 -printf 'S %m:%u %p\n' 2>/dev/null | sort
+  awk -F: '$3==0{print "Z - "$1}' /etc/passwd
+  return 0
+}
+
+seal_create() {
+  install -d -m 700 "$STATE_DIR"
+  seal_state >"$SEAL_FILE.tmp" && mv "$SEAL_FILE.tmp" "$SEAL_FILE" && chmod 600 "$SEAL_FILE"
+}
+
+pkg_verified() { # path -> 0 if byte-identical to what its Ubuntu package ships (a normal update)
+  local p=$1 pkg sum want
+  pkg=$(dpkg -S "$p" 2>/dev/null | grep -v '^diversion' | head -1 | cut -d: -f1 | cut -d, -f1)
+  [[ -n $pkg ]] || return 1
+  sum=$(md5sum "$p" 2>/dev/null | cut -d' ' -f1)
+  want=$(cat /var/lib/dpkg/info/"$pkg".md5sums /var/lib/dpkg/info/"$pkg":*.md5sums 2>/dev/null \
+         | awk -v f="${p#/}" '$2==f{print $1; exit}')
+  [[ -z $want ]] && want=$(dpkg-query -W -f='${Conffiles}\n' "$pkg" 2>/dev/null | awk -v f="$p" '$1==f{print $2; exit}')
+  [[ -n $want && $sum == "$want" ]]
+}
+
+tamper_check() { # prints one line per unexpected change; silently accepts verified package updates
+  [[ -s $SEAL_FILE ]] || { echo "tamper seal missing - run: sudo secbox seal"; return 0; }
+  local -A old=() new=()
+  local k v line kind path report="" pending=0
+  while read -r kind v path; do old["$kind $path"]=$v; done <"$SEAL_FILE"
+  while read -r kind v path; do new["$kind $path"]=$v; done < <(seal_state)
+  for k in "${!new[@]}"; do
+    kind=${k%% *}; path=${k#* }
+    if [[ -z ${old[$k]+x} ]]; then
+      case $kind in
+        F) if [[ $path == /etc/ld.so.preload ]]; then report+="CRITICAL: $path created (library-injection rootkit technique)"$'\n'
+           elif pkg_verified "$path"; then pending=1
+           else report+="new protected file: $path"$'\n'; fi ;;
+        U) report+="new startup entry: $path"$'\n' ;;
+        S) if pkg_verified "$path"; then pending=1; else report+="new SUID/SGID program: $path (${new[$k]})"$'\n'; fi ;;
+        Z) report+="CRITICAL: extra root (UID 0) account: $path"$'\n' ;;
+      esac
+    elif [[ ${old[$k]} != "${new[$k]}" ]]; then
+      if pkg_verified "$path"; then pending=1
+      else
+        case $kind in
+          F) report+="modified: $path"$'\n' ;;
+          S) report+="SUID/SGID permissions changed: $path (${old[$k]} -> ${new[$k]})"$'\n' ;;
+        esac
+      fi
+    fi
+  done
+  for k in "${!old[@]}"; do
+    [[ -n ${new[$k]+x} ]] && continue
+    kind=${k%% *}; path=${k#* }
+    case $kind in
+      F) report+="protected file deleted: $path"$'\n' ;;
+      U) report+="startup entry removed: $path"$'\n' ;;
+      S) pending=1 ;;   # SUID programs disappearing (package removal) is not a threat
+      Z) pending=1 ;;
+    esac
+  done
+  if [[ -z $report ]]; then
+    (( pending )) && { seal_create; logger -t secbox "tamper seal refreshed after verified package update" || true; }
+    return 0
+  fi
+  printf 'TAMPER ALERT - %s' "$(sort <<<"${report%$'\n'}" | head -12)"
+  echo
+  echo "(If you made these changes yourself, accept them with: sudo secbox seal)"
+}
+
+fw_fingerprint() {
+  local c
+  for c in input forward output postrouting ips_inline; do nft list chain inet secbox "$c" 2>/dev/null; done | sha256sum | cut -c1-64
+}
+fw_seal() { install -d -m 700 "$STATE_DIR"; fw_fingerprint >"$FW_SEAL"; chmod 600 "$FW_SEAL"; }
+fw_check() { # firewall changed by anything other than 'secbox firewall' -> restore it
+  [[ -s $FW_SEAL ]] || { fw_seal; return 0; }
+  [[ $(fw_fingerprint) == "$(cat "$FW_SEAL")" ]] && return 0
+  cmd_firewall --quiet >/dev/null 2>&1 || true
+  if [[ $(fw_fingerprint) == "$(cat "$FW_SEAL")" ]]; then echo "firewall rules were changed outside SecBox - restored"
+  else echo "FIREWALL CHANGED and could not be restored"; fi
+}
+
+peer_check() { # rogue VPN peers = hidden backdoor access to the network
+  [[ -f $WG_CONF ]] || return 0
+  local blocks markers n conf_keys live_keys rogue
+  blocks=$(grep -c '^\[Peer\]' "$WG_CONF" || true); markers=$(grep -c '^# BEGIN_PEER ' "$WG_CONF" || true)
+  (( blocks > markers )) && echo "VPN config contains $((blocks - markers)) peer(s) not created by secbox ($WG_CONF)"
+  while read -r n; do
+    [[ -n $n && ! -f $CLIENT_DIR/$n.conf ]] && echo "VPN peer '$n' has no device profile (added outside secbox?)"
+  done < <(sed -n 's/^# BEGIN_PEER //p' "$WG_CONF")
+  ip link show wg0 >/dev/null 2>&1 || return 0
+  conf_keys=$(awk '/^\[Peer\]/{p=1} p && $1=="PublicKey"{print $3; p=0}' "$WG_CONF" | sort)
+  live_keys=$(wg show wg0 peers 2>/dev/null | sort)
+  rogue=$(comm -13 <(echo "$conf_keys") <(echo "$live_keys") | grep -v '^$' || true)
+  if [[ -n $rogue ]]; then
+    wg_reload
+    echo "unknown VPN peer(s) injected into the running tunnel - removed: $(echo $rogue | cut -c1-90)"
+  fi
+  return 0
+}
+
+watchdog_timers() { # monitoring that is switched off must not go unnoticed
+  local t
+  for t in secbox-health secbox-daily secbox-weekly secbox-flowguard; do
+    [[ -f /etc/systemd/system/$t.timer ]] || continue
+    systemctl is-enabled --quiet "$t.timer" 2>/dev/null && systemctl is-active --quiet "$t.timer" && continue
+    if systemctl enable --now "$t.timer" >/dev/null 2>&1; then echo "monitoring timer $t had been switched off - re-enabled"
+    else echo "monitoring timer $t is off and could not be re-enabled"; fi
+  done
+  return 0
+}
+
+runtime_check() { # live security settings that must never drift
+  local v
+  v=$(sshd -T 2>/dev/null | awk 'tolower($1)=="permitrootlogin"{print $2}')
+  [[ $v == no ]] || echo "SSH now permits root login ($v)"
+  v=$(sshd -T 2>/dev/null | awk 'tolower($1)=="passwordauthentication"{print $2}')
+  [[ $v == no ]] || echo "SSH now permits password logins"
+  [[ $(sysctl -n kernel.randomize_va_space 2>/dev/null) == 2 ]] || echo "kernel ASLR weakened"
+  [[ -e /etc/ld.so.preload ]] && echo "CRITICAL: /etc/ld.so.preload exists"
+  { aa-enabled -q 2>/dev/null || [[ $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null) == Y ]]; } || echo "AppArmor disabled"
+  return 0
+}
+
+journal_verify() { # Forward-Secure-Sealed journal: proves logs were not edited after the fact
+  [[ -s $JOURNAL_KEY ]] || return 3
+  local f out key bad="" dir
+  key=$(cat "$JOURNAL_KEY"); dir="/var/log/journal/$(cat /etc/machine-id 2>/dev/null)"
+  for f in "$dir"/system*.journal; do
+    [[ -f $f ]] || continue
+    out=$(journalctl --verify --verify-key="$key" --file "$f" 2>&1) && continue
+    # systemd 25x-26x bug: a file rotated within one sealing interval fails only the epoch
+    # *continuity* check although every entry tag verifies. Anything else is real tampering.
+    if has 'Epoch sequence not continuous' <<<"$out" && ! has -iE 'tag failed|hash|invalid object' <<<"$out"; then continue; fi
+    bad+="$(basename "$f"): $(grep -m1 -vE '^(PASS|FAIL)' <<<"$out" | cut -c1-120)"$'\n'
+  done
+  [[ -z $bad ]] && return 0
+  printf '%s' "$bad" | head -3; return 1
+}
+
+cmd_seal() {
+  need_root seal; load_env
+  case ${1:-} in
+    --check|check)
+      local out; out=$(tamper_check; peer_check)
+      if [[ -n $out ]]; then echo "$out"; return 1; fi
+      info "No tampering detected (protected files, startup entries, SUID programs, root accounts, VPN peers)."
+      ;;
+    *)
+      with_lock
+      seal_create; fw_seal
+      logger -t secbox "tamper seal re-created by $(logname 2>/dev/null || echo root)" || true
+      info "Tamper seal created: $(grep -c '^F ' "$SEAL_FILE") files, $(grep -c '^U ' "$SEAL_FILE") startup entries, $(grep -c '^S ' "$SEAL_FILE") SUID/SGID programs."
+      ;;
+  esac
+}
+
+cmd_modlock() { # called at boot by secbox-modlock.service
+  need_root modlock; load_env
+  [[ ${MODULE_LOCK:-no} == yes ]] || { info "kernel module lock is off (enable: sudo secbox set MODULE_LOCK yes, then reboot)"; return 0; }
+  local m
+  for m in $MODLOCK_PRELOAD; do modprobe -q "$m" 2>/dev/null || true; done
+  sysctl -q -w kernel.modules_disabled=1 && logger -t secbox "kernel module loading locked until reboot" || true
+}
+
+# ----------------------------------------------------------------------------- Essential Eight (ACSC)
+# The Australian Cyber Security Centre's Essential Eight, mapped to a Linux VPN gateway.
+# Strategies written for Windows desktops (Office macros, browser hardening) apply to the
+# DEVICES SecBox protects; those are covered in the panel's device security review.
+LASTLOGIN_DIR="$STATE_DIR/lastlogin"
+PATCH_STATE="$STATE_DIR/security-pending.since"
+E8_INACTIVE_DAYS=45          # ML2: disable privileged accounts unused for 45 days
+E8_PATCH_HOURS=48            # strictest ML1 window (exploit exists): 48 hours
+
+pending_security_updates() { # -> one package name per line
+  apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | awk '/^Inst / && /-security/ {print $2}' | sort -u
+}
+patch_age_hours() { # hours the oldest still-pending security update has been waiting (0 = none pending)
+  local pend; pend=$(pending_security_updates)
+  if [[ -z $pend ]]; then rm -f "$PATCH_STATE"; echo 0; return; fi
+  [[ -s $PATCH_STATE ]] || date +%s >"$PATCH_STATE"
+  echo $(( ( $(date +%s) - $(cat "$PATCH_STATE") ) / 3600 ))
+}
+os_eol_days() { # days until this Ubuntu release stops getting security fixes ("" if unknown)
+  . /etc/os-release 2>/dev/null
+  ubuntu-distro-info --series="${VERSION_CODENAME:-}" --days=eol 2>/dev/null || true
+}
+noexec_mounts_ok() { local m; for m in /tmp /var/tmp /dev/shm /home; do findmnt -no OPTIONS "$m" 2>/dev/null | has noexec || return 1; done; }
+admin_users() { getent group sudo | cut -d: -f4 | tr ',' '\n' | grep -v '^$' || true; }
+inactive_admins() { # privileged accounts not used for E8_INACTIVE_DAYS
+  local u last now; now=$(date +%s)
+  for u in $(admin_users); do
+    passwd -S "$u" 2>/dev/null | awk '{print $2}' | has -x L && [[ $(getent passwd "$u" | cut -d: -f7) == */nologin ]] && continue
+    last=$(cat "$LASTLOGIN_DIR/$u" 2>/dev/null || stat -c %Z "/home/$u" 2>/dev/null || echo "$now")
+    (( (now - last) / 86400 >= E8_INACTIVE_DAYS )) && echo "$u ($(( (now - last) / 86400 )) days)"
+  done
+  return 0
+}
+mfa_on() { sshd -T 2>/dev/null | has -ix 'authenticationmethods publickey,keyboard-interactive'; }
+desktop_apps() { dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1=="ii"{print $2}' \
+  | grep -E '^(firefox|chromium|google-chrome|libreoffice|openjdk-[0-9]+-jre|default-jre|thunderbird|adobe)' || true; }
+backup_verify() { # decrypt the newest backup and confirm it really restores the current config
+  local f tmpd
+  f=$(ls -1t "$BACKUP_DIR"/*.gpg 2>/dev/null | head -1); [[ -n $f ]] || { echo "no backup"; return 1; }
+  tmpd=$(mktemp -d)
+  if ! gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$ETC_DIR/backup.key" -d "$f" 2>/dev/null | tar -C "$tmpd" -xzf - 2>/dev/null; then
+    rm -rf "$tmpd"; echo "newest backup does not decrypt/extract: $(basename "$f")"; return 1
+  fi
+  local p bad=""
+  for p in etc/wireguard/wg0.conf etc/wireguard/server.key etc/secbox/secbox.env etc/nftables.conf; do
+    [[ -f $tmpd/$p ]] || { bad+=" missing:$p"; continue; }
+    [[ $p == etc/wireguard/server.key ]] && { cmp -s "$tmpd/$p" "/$p" || bad+=" differs:$p"; }
+  done
+  rm -rf "$tmpd"
+  [[ -z $bad ]] && { date +%s >"$STATE_DIR/backup-verified"; return 0; }
+  echo "restore test problem:$bad"; return 1
+}
+
+e8_report() { # prints the report; sets E8_GAPS
+  E8_GAPS=0
+  local r eol age ia
+  row() { printf '  %-6s %-34s %s\n' "$1" "$2" "$3"; [[ $1 == GAP ]] && E8_GAPS=$((E8_GAPS+1)); return 0; }
+  echo "ACSC Essential Eight — $(host)  ($(date -u '+%F %H:%M UTC'))"
+  echo "Maturity Level One controls, applied to this Linux VPN gateway."
+  echo
+  echo "1. Application control"
+  noexec_mounts_ok && row OK "no programs run from temp/user dirs" "/tmp /var/tmp /dev/shm /home mounted noexec" \
+                   || row GAP "user-writable dirs allow execution" "fix: re-run the installer, then reboot"
+  { aa-enabled -q 2>/dev/null || [[ $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null) == Y ]]; } \
+    && row OK "AppArmor enforcing" "$(aa-status 2>/dev/null | awk '/profiles are in enforce mode/{print $1" profiles enforced"}')" \
+    || row GAP "AppArmor not enforcing" ""
+  auditctl -l 2>/dev/null | has exec_blocked && row OK "blocked executions are logged" "auditd key exec_blocked" \
+    || row GAP "blocked executions not logged yet" "audit rules load at next reboot"
+  echo "2. Patch applications   6. Patch operating systems"
+  apt-config dump 2>/dev/null | has 'Unattended-Upgrade "1"' && row OK "automatic security patching" "daily; reboot ${REBOOT_TIME:-17:30} UTC if needed" \
+    || row GAP "automatic patching off" ""
+  age=$(patch_age_hours)
+  if (( age == 0 )); then row OK "no security updates pending" ""
+  elif (( age < E8_PATCH_HOURS )); then row OK "security updates pending ${age}h" "within the ${E8_PATCH_HOURS}h window"
+  else row GAP "security updates pending ${age}h" "run: sudo secbox update"; fi
+  eol=$(os_eol_days)
+  if [[ -z $eol ]]; then row INFO "OS support end unknown" ""
+  elif (( eol < 0 )); then row GAP "OS release UNSUPPORTED" "$(( -eol )) days past end of life — upgrade now"
+  elif (( eol < 90 )); then row GAP "OS support ends in $eol days" "plan: sudo do-release-upgrade"
+  else row OK "OS release supported" "$eol days of security fixes left"; fi
+  . /etc/os-release 2>/dev/null; [[ ${VERSION:-} == *LTS* ]] || row INFO "interim (non-LTS) release" "only 9 months support; an LTS release is preferable for a gateway"
+  [[ $IPS_MODE != off ]] && row OK "threat signatures updated weekly" "Suricata / Emerging Threats"
+  echo "3. Microsoft Office macros"
+  row N/A "no Office on the gateway" "devices: panel > Device security review"
+  echo "4. User application hardening"
+  [[ -z $(desktop_apps) ]] && row OK "no browser/Office/Java on gateway" "" || row GAP "desktop apps installed" "$(desktop_apps | tr '\n' ' ')"
+  [[ $(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo 0) -gt 0 ]] && row OK "ads/malvertising blocked for devices" "$(cat "$STATE_DIR/blocklist-count") domains"
+  echo "5. Restrict administrative privileges"
+  row OK "admins: $(admin_users | tr '\n' ' ')" "root SSH login disabled; sudo needs a password"
+  grep -qE '^auth[[:space:]]+required[[:space:]]+pam_wheel.so' /etc/pam.d/su && row OK "su restricted to admins" "" || row GAP "any user may try su" ""
+  ia=$(inactive_admins)
+  [[ -z $ia ]] && row OK "no inactive admin accounts" "(${E8_INACTIVE_DAYS}-day rule)" || row GAP "inactive admin: $ia" "disable: sudo usermod -L -e 1 <user>"
+  [[ -f /var/log/sudo.log ]] && auditctl -s 2>/dev/null | has -x 'enabled 2' && row OK "privileged actions logged, tamper-proof" "sudo log + immutable audit + sealed journal" \
+    || row GAP "privileged-action logging incomplete" ""
+  echo "7. Multi-factor authentication"
+  mfa_on && row OK "SSH needs key + authenticator code" "" || row GAP "SSH is single-factor (key only)" "enable: sudo secbox mfa enable"
+  row INFO "VPN devices: key per device" "WireGuard has no MFA; protect devices with screen lock + 2FA (device review)"
+  echo "8. Regular backups"
+  [[ -n $(find "$BACKUP_DIR" -name '*.gpg' -mtime -2 2>/dev/null | head -1) ]] && row OK "daily encrypted backup" "AES-256, 14 kept, root-only" || row GAP "no recent backup" ""
+  [[ -n $(find "$STATE_DIR/backup-verified" -mtime -8 2>/dev/null) ]] && row OK "restore tested this week" "newest backup decrypted and checked" \
+    || row GAP "restore not tested this week" "run: sudo secbox backup-test"
+  row INFO "offsite copy" "enable Vultr Automatic Backups + keep: sudo secbox backup --export"
+  echo
+  if (( E8_GAPS == 0 )); then echo "RESULT: all applicable Maturity Level One controls in place"
+  else echo "RESULT: $E8_GAPS gap(s) — see GAP lines"; fi
+}
+e8_facts() { # machine-readable gateway results for the business assessment (secbox-e8)
+  local age eol v
+  age=$(patch_age_hours); eol=$(os_eol_days)
+  v=gap; (( age < E8_PATCH_HOURS )) && [[ -n $eol ]] && (( eol >= 0 )) && v=ok; echo "patch_os=$v"
+  v=gap; apt-config dump 2>/dev/null | has 'Unattended-Upgrade "1"' && (( age < E8_PATCH_HOURS )) && v=ok; echo "patch_apps=$v"
+  v=gap; mfa_on && v=ok; echo "mfa=$v"
+  v=gap; [[ -n $(find "$BACKUP_DIR" -name '*.gpg' -mtime -2 2>/dev/null | head -1) && -n $(find "$STATE_DIR/backup-verified" -mtime -8 2>/dev/null) ]] && v=ok; echo "backups=$v"
+  v=gap; noexec_mounts_ok && v=ok; echo "appctl=$v"
+  v=gap; grep -qE '^auth[[:space:]]+required[[:space:]]+pam_wheel.so' /etc/pam.d/su && [[ -z $(inactive_admins) ]] \
+         && sshd -T 2>/dev/null | has -ix 'permitrootlogin no' && v=ok; echo "admin=$v"
+  v=gap; [[ -z $(desktop_apps) ]] && v=ok; echo "hardening=$v"
+}
+cmd_e8() {
+  need_root e8; load_env
+  [[ ${1:-} == --facts ]] && { e8_facts; return 0; }
+  local out; out=$(e8_report); echo "$out" >"$STATE_DIR/e8-last.txt"
+  [[ ${1:-} == --quiet ]] || echo "$out"
+  [[ ${1:-} == --notify ]] && notify "SecBox $(host): Essential Eight" default "flag-au" "$(grep -E 'GAP|RESULT' <<<"$out")"
+  grep -q 'all applicable' <<<"$out"
+}
+cmd_backup_test() {
+  need_root backup-test; load_env
+  local out
+  if out=$(backup_verify); then info "Restore test passed: newest backup decrypts and contains the current VPN keys and settings."
+  else warn "$out"; notify "SecBox $(host): backup restore test FAILED" high "warning" "$out"; return 1; fi
+}
+
+# MFA for SSH: key AND a 6-digit authenticator code (TOTP). Safety net like ssh-vpn-only.
+MFA_SSHD="/etc/ssh/sshd_config.d/00-secbox.conf"
+mfa_apply() { # on|off
+  if [[ $1 == on ]]; then
+    sed -i 's/^AuthenticationMethods .*/AuthenticationMethods publickey,keyboard-interactive/; s/^KbdInteractiveAuthentication .*/KbdInteractiveAuthentication yes/' "$MFA_SSHD"
+    if ! grep -q 'pam_google_authenticator' /etc/pam.d/sshd; then
+      sed -i 's/^@include common-auth/# secbox-mfa: password auth replaced by TOTP\n# @include common-auth\nauth required pam_google_authenticator.so/' /etc/pam.d/sshd
+    fi
+  else
+    sed -i 's/^AuthenticationMethods .*/AuthenticationMethods publickey/; s/^KbdInteractiveAuthentication .*/KbdInteractiveAuthentication no/' "$MFA_SSHD"
+    sed -i '/^# secbox-mfa: password auth replaced by TOTP$/d; /^auth required pam_google_authenticator.so$/d; s/^# @include common-auth$/@include common-auth/' /etc/pam.d/sshd
+  fi
+  sshd -t || return 1
+  systemctl restart ssh
+  set_env SSH_MFA "$([[ $1 == on ]] && echo yes || echo no)"
+  seal_create
+}
+cmd_mfa() {
+  need_root mfa; load_env
+  local u=$ADMIN_USER gf="/home/$ADMIN_USER/.google_authenticator"
+  case ${1:-status} in
+    enable)
+      command -v google-authenticator >/dev/null || die "install first: apt install libpam-google-authenticator"
+      if [[ ! -s $gf || ${2:-} == --new ]]; then
+        local noconf=(); [[ -t 0 ]] || noconf=(-C)   # interactive: confirm a code from the app first
+        sudo -u "$u" google-authenticator -t -d -f -r 3 -R 30 -w 3 -Q UTF8 -l "$u@$(host)" -i SecBox -s "$gf" "${noconf[@]}" \
+          || die "could not create the authenticator secret"
+        chmod 400 "$gf"
+      else
+        info "Using the existing authenticator secret in $gf (new one: sudo secbox mfa enable --new)"
+      fi
+      mfa_apply on || { mfa_apply off; die "SSH config test failed; MFA not enabled"; }
+      systemctl stop secbox-mfa-revert.timer >/dev/null 2>&1 || true
+      systemd-run --quiet --unit=secbox-mfa-revert --on-active=10min "$SELF" mfa disable
+      cat <<EOF
+==> SSH now requires your key AND a 6-digit code from your authenticator app.
+    Scan the QR code above (or type the secret) into Google Authenticator, Microsoft
+    Authenticator, 1Password, Bitwarden, etc. KEEP the emergency scratch codes.
+    SAFETY NET: MFA switches itself off in 10 minutes unless you confirm.
+    1. Open a NEW terminal:  ssh $u@$SERVER_ENDPOINT   (you will be asked for the code)
+    2. If that works, run:   sudo secbox mfa confirm
+EOF
+      ;;
+    confirm) systemctl stop secbox-mfa-revert.timer >/dev/null 2>&1 || true; info "MFA confirmed and permanent." ;;
+    disable) systemctl stop secbox-mfa-revert.timer >/dev/null 2>&1 || true; mfa_apply off; info "SSH MFA disabled (key only)." ;;
+    status)  mfa_on && echo "SSH MFA: ON (key + authenticator code)" || echo "SSH MFA: off (key only) — enable: sudo secbox mfa enable" ;;
+    *) die "usage: secbox mfa enable|confirm|disable|status" ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------- monitoring
+collect_issues() {
+  local s pct
+  for s in "${SERVICES[@]}"; do
+    systemctl is-active --quiet "$s" && continue
+    if [[ $s == auditd || $s == apparmor ]]; then
+      echo "$s is not running"
+      continue
+    fi
+    systemctl restart "$s" >/dev/null 2>&1 || true
+    sleep 2
+    if systemctl is-active --quiet "$s"; then echo "$s was down - auto-restarted"
+    else echo "$s is DOWN (restart failed)"; fi
+  done
+  if ! nft list table inet secbox >/dev/null 2>&1; then
+    nft -f "$NFT_CONF" >/dev/null 2>&1 && echo "firewall rules were missing - restored" \
+      || echo "FIREWALL NOT LOADED"
+  fi
+  if [[ -z $(dig +short +time=3 +tries=1 @127.0.0.1 archive.ubuntu.com A 2>/dev/null) ]]; then
+    echo "DNS resolver not answering"
+  fi
+  watchdog_timers
+  fw_check
+  peer_check
+  runtime_check
+  tamper_check
+  pct=$(df --output=pcent / | tail -1 | tr -dc '0-9')
+  (( pct >= 85 )) && echo "disk ${pct}% full"
+  local mem; mem=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+  (( mem < 80 )) && echo "low memory: ${mem}MB available"
+  return 0
+}
+
+cmd_health() {
+  need_root health; load_env
+  install -d -m 700 "$STATE_DIR"
+  local now last
+  now=$(collect_issues)
+  last=$(cat "$STATE_DIR/health.last" 2>/dev/null || true)
+  if [[ $now != "$last" ]]; then
+    if [[ -n $now ]]; then
+      notify "SecBox $(host): problem detected" high "rotating_light" "$now"
+    elif [[ -n $last ]]; then
+      notify "SecBox $(host): all systems normal" default "white_check_mark" "Recovered from: $last"
+    fi
+    printf '%s' "$now" >"$STATE_DIR/health.last"
+  fi
+  [[ ${1:-} == --quiet ]] || { [[ -n $now ]] && echo "$now" || echo "all checks passed"; }
+}
+
+cmd_daily() {
+  need_root daily; load_env
+  install -d -m 700 "$STATE_DIR"
+  local report="" rc=0 summary prio=default now active=0 ts banned reboot
+
+  # 1. file integrity
+  summary=$(aide_check) || rc=$?
+  case $rc in
+    0) report+="Integrity: no unexpected file changes"$'\n' ;;
+    1) if [[ /var/log/dpkg.log -nt /var/lib/aide/aide.db ]]; then
+         report+="Integrity: files changed (security updates were installed — likely the cause)"$'\n'
+       else
+         report+="Integrity: FILES CHANGED WITHOUT ANY UPDATE — investigate!"$'\n'; prio=high
+       fi
+       report+="$summary"$'\n'"Review: sudo secbox aide-report | Accept: sudo secbox aide-accept"$'\n' ;;
+    3) report+="Integrity: baseline still being built"$'\n' ;;
+    *) report+="Integrity: AIDE check error"$'\n'; prio=high ;;
+  esac
+
+  # 1b. logs not tampered with (forward-secure sealing) + monitoring still switched on
+  local jout jrc=0; jout=$(journal_verify) || jrc=$?
+  case $jrc in
+    0) report+="Logs: sealed journal verified (not edited)"$'\n' ;;
+    3) ;;
+    *) report+="Logs: SEALED JOURNAL VERIFICATION FAILED - logs may have been edited: $jout"$'\n'; prio=high ;;
+  esac
+  local pa; pa=$(patch_age_hours)
+  (( pa >= E8_PATCH_HOURS )) && { report+="Patching: security updates pending ${pa}h (Essential Eight: ${E8_PATCH_HOURS}h) - run: sudo secbox update"$'\n'; prio=high; }
+  local eol; eol=$(os_eol_days); [[ -n $eol ]] && (( eol < 90 )) && { report+="OS SUPPORT: ends in $eol days - plan: sudo do-release-upgrade"$'\n'; prio=high; }
+  local ia; ia=$(inactive_admins); [[ -n $ia ]] && report+="Inactive admin account (45+ days): $ia"$'\n'
+  local wd; wd=$(watchdog_timers)
+  [[ -n $wd ]] && { report+="Watchdog: $wd"$'\n'; prio=high; }
+
+  # 2. encrypted backup
+  if cmd_backup --quiet; then report+="Backup: OK ($(ls -1 "$BACKUP_DIR"/*.gpg 2>/dev/null | wc -l) kept)"$'\n'
+  else report+="Backup: FAILED"$'\n'; prio=high; fi
+
+  # 3. activity
+  now=$(date +%s)
+  if ip link show wg0 >/dev/null 2>&1; then
+    while read -r _ ts; do (( ts > 0 && now - ts < 86400 )) && active=$((active+1)); done < <(wg show wg0 latest-handshakes)
+  fi
+  report+="Devices active (24h): $active of $(ls -1 "$CLIENT_DIR"/*.conf 2>/dev/null | wc -l)"$'\n'
+  banned=$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Total banned/{gsub(/[ \t]/,"",$2); print $2}')
+  report+="SSH attackers banned (total): ${banned:-0}"$'\n'
+  report+="Blocklist: $(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo '?') domains"$'\n'
+  reboot=no; [[ -f /var/run/reboot-required ]] && reboot=yes
+  report+="Reboot pending: $reboot | Disk: $(df --output=pcent / | tail -1 | tr -d ' ') | Up: $(uptime -p | sed 's/^up //')"$'\n'
+  [[ -f $STATE_DIR/lynis-score ]] && report+="Hardening score (Lynis): $(cat "$STATE_DIR/lynis-score")/100"$'\n'
+  local issues; issues=$(cat "$STATE_DIR/health.last" 2>/dev/null || true)
+  [[ -n $issues ]] && { report+="OPEN ISSUES: $issues"$'\n'; prio=high; }
+
+  # 4. data flow summary
+  report+="$(traffic_summary_line)"$'\n'
+  update_seen_domains || true
+
+  echo "$report" >"$STATE_DIR/daily-last.txt"
+  notify "SecBox $(host): daily security report" "$prio" "shield" "$report"
+  [[ ${1:-} == --quiet ]] || echo "$report"
+}
+
+cmd_audit() {
+  need_root audit; load_env
+  command -v lynis >/dev/null || die "lynis not installed"
+  info "Running Lynis security audit (1-3 minutes)..."
+  nice -n 10 lynis audit system --quick --quiet --no-colors >/dev/null 2>&1 || true
+  local score
+  score=$(awk -F= '/^hardening_index=/{print $2}' /var/log/lynis-report.dat 2>/dev/null)
+  [[ -n $score ]] || die "could not read Lynis report"
+  echo "$score" >"$STATE_DIR/lynis-score"
+  echo "Hardening index: $score/100"
+  echo "Warnings:";    grep '^warning\[\]=' /var/log/lynis-report.dat | cut -d= -f2- | cut -d'|' -f1,2 | sed 's/^/  - /' || echo "  none"
+  echo "Top suggestions (full list: /var/log/lynis-report.dat):"
+  grep '^suggestion\[\]=' /var/log/lynis-report.dat | cut -d= -f2- | cut -d'|' -f2 | head -10 | sed 's/^/  - /' || true
+  [[ ${1:-} == --notify ]] && notify "SecBox $(host): security audit" default "mag" "Lynis hardening index: $score/100"
+  return 0
+}
+
+cmd_weekly() {
+  need_root weekly; load_env
+  cmd_blocklist_update --quiet || true
+  [[ $IPS_MODE != off ]] && { ips_rules_update >/dev/null 2>&1 || notify "SecBox $(host): IPS rule update failed" default "warning" "Run: sudo secbox ips update"; }
+  cmd_audit --notify >/dev/null 2>&1 || true
+  cmd_backup_test >/dev/null 2>&1 || true
+  cmd_e8 --notify >/dev/null 2>&1 || true
+  if command -v debsums >/dev/null; then   # binaries that differ from what Ubuntu shipped
+    local bad; bad=$(nice -n 15 debsums -c 2>/dev/null | head -20 || true)
+    echo "$bad" >"$STATE_DIR/debsums-last.txt"
+    [[ -n $bad ]] && notify "SecBox $(host): system programs modified" high "rotating_light" \
+      "These installed program files no longer match Ubuntu's originals:"$'\n'"$bad"
+  fi
+  return 0
+}
+
+cmd_status() {
+  need_root status; load_env
+  local s st
+  echo "SecBox on $(host)  —  endpoint ${SERVER_ENDPOINT}:${WG_PORT}/udp"
+  echo
+  echo "Services:"
+  for s in "${SERVICES[@]}"; do
+    st=$(systemctl is-active "$s" 2>/dev/null || true)
+    printf '  %-16s %s\n' "$s" "$st"
+  done
+  echo
+  echo "Protection:"
+  printf '  %-28s %s\n' "SSH open to internet:" "$SSH_PUBLIC"
+  printf '  %-28s %s\n' "Device isolation:" "$CLIENT_ISOLATION"
+  printf '  %-28s %s\n' "Privacy level:" "$PRIVACY_LEVEL"
+  printf '  %-28s %s\n' "Intrusion prevention:" "$IPS_MODE"
+  printf '  %-28s %s\n' "Encrypted-DNS bypass block:" "$DOH_BLOCK"
+  printf '  %-28s %s\n' "Upload alert threshold:" "${UPLOAD_ALERT_MB} MB/hour (auto-quarantine: $AUTO_QUARANTINE)"
+  printf '  %-28s %s\n' "Quarantined devices:" "${QUARANTINE:-none}"
+  printf '  %-28s %s\n' "Blocked domains:" "$(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo '?')"
+  printf '  %-28s %s\n' "SSH bans (current):" "$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Currently banned/{gsub(/[ \t]/,"",$2);print $2}')"
+  printf '  %-28s %s\n' "Phone alerts:" "$([[ -n $NTFY_TOPIC ]] && echo "on (topic: $NTFY_TOPIC)" || echo off)"
+  printf '  %-28s %s\n' "Lynis hardening index:" "$(cat "$STATE_DIR/lynis-score" 2>/dev/null || echo 'not run yet: sudo secbox audit')"
+  printf '  %-28s %s\n' "Last backup:" "$(ls -1t "$BACKUP_DIR"/*.gpg 2>/dev/null | head -1 | xargs -r basename || echo none)"
+  printf '  %-28s %s\n' "Health:" "$(cat "$STATE_DIR/health.last" 2>/dev/null | tr '\n' ';' || true)"
+  echo
+  cmd_list
+}
+
+cmd_test_alert() {
+  need_root test-alert; load_env
+  [[ -n $NTFY_TOPIC ]] || die "alerts are not configured (NTFY_TOPIC empty in $ENV_FILE)"
+  notify "SecBox $(host): test alert" default "bell" "If you can read this on your phone, alerts work."
+  info "Test alert sent to ${NTFY_SERVER%/}/$NTFY_TOPIC"
+}
+
+cmd_help() {
+  cat <<'EOF'
+secbox — manage your SecBox security gateway (run with sudo)
+
+DEVICES
+  add <name>              Add a device and show its QR code (phones scan it)
+  show <name>             Print a device's config (paste/import on computers & routers)
+  qr <name> [--png]       Show the QR code again (or save a PNG to your home folder)
+  export <name>           Copy a device's .conf to your home folder for download
+  forget-key <name>       Wipe the device's private key from the server after import
+  remove <name>           Revoke a device instantly (lost/stolen device)
+  list                    Devices, VPN IPs, last seen, traffic
+
+PROTECTION
+  status                  Overview of every protection layer
+  firewall                Re-apply the firewall from settings
+  ssh-vpn-only on|confirm|off   Close SSH to the internet (10-minute auto-undo safety net)
+  isolation on|off        Block/allow VPN devices talking to each other
+  blocklist-update        Refresh malware/ad/tracker DNS blocklists now
+  allow <domain>          Never block this domain
+  block <domain>          Always block this domain
+
+MONITORING & RECOVERY
+  health                  Run health checks (auto every 15 min)
+  daily                   Integrity check + backup + phone report (auto daily)
+  audit                   Lynis security audit with hardening score
+  aide-report             Show the last file-integrity report
+  aide-accept             Accept current files as the trusted baseline
+  backup [--export]       Encrypted backup now (--export copies it to your home folder)
+  test-alert              Send a test notification to your phone
+  events                  Security events: logins, bans, sudo use, file changes
+
+DATA FLOW & LEAK PREVENTION
+  traffic [device] [hours]   What each device sends out, to where; new destinations; blocks
+  quarantine <device>     Cut a device's internet instantly (suspected leak/infection)
+  release <device>        Restore a quarantined device
+  privacy [standard|strict|max]   Tracker/telemetry blocking level
+  ips [status|alerts|update|ips|ids|off]   Intrusion prevention (Suricata)
+  set <KEY> <value>       UPLOAD_ALERT_MB, AUTO_QUARANTINE, DOH_BLOCK, DNS_LOGGING, SMTP_BLOCK, MODULE_LOCK
+
+SELF-PROTECTION
+  tamper-check            Check for tampering (keys, cron, startup, SUID, root accounts, VPN peers)
+  seal                    Accept the current state as trusted (after YOUR OWN changes)
+  set MODULE_LOCK yes     Lock kernel module loading after boot (rootkit protection)
+
+ESSENTIAL EIGHT (ACSC)
+  e8                      Essential Eight compliance report for this gateway
+  e8-assess ...           Business Essential Eight assessment (easiest: sudo secbox panel)
+  mfa enable|status       SSH multi-factor: key + authenticator code (auto-reverts unless confirmed)
+  backup-test             Prove the newest backup restores (also runs weekly)
+
+QA, UPDATES & RECOVERY
+  panel                   Open the menu-driven control panel
+  selftest                Run the full QA self-test (PASS/FAIL per protection)
+  update [--yes]          Install updates with QA: test -> backup -> update -> re-test
+  backups                 List encrypted backups
+  restore [file]          Restore settings from a backup (latest if none given)
+EOF
+}
+
+# ----------------------------------------------------------------------------- data flow: per-device accounting
+TRAFFIC_DIR="$STATE_DIR/traffic"
+MB=1048576
+
+# Hourly: sample WireGuard per-device counters, detect unusual uploads, process IPS alerts
+cmd_flowguard() {
+  need_root flowguard; load_env
+  install -d -m 700 "$TRAFFIC_DIR"
+  local now pub rx tx name lrx ltx up down thr avg n f
+  now=$(date +%s); thr=$(( UPLOAD_ALERT_MB * MB ))
+  declare -A NAME
+  for f in "$CLIENT_DIR"/*.conf; do
+    [[ -e $f ]] || continue
+    name=$(basename "$f" .conf); pub=$(peer_field "$name" PublicKey)
+    [[ -n $pub ]] && NAME[$pub]=$name
+  done
+  ip link show wg0 >/dev/null 2>&1 || return 0
+  while read -r pub rx tx; do
+    name=${NAME[$pub]:-}; [[ -n $name ]] || continue
+    if [[ ! -f $TRAFFIC_DIR/$name.last ]]; then echo "$rx $tx" >"$TRAFFIC_DIR/$name.last"; continue; fi
+    read -r lrx ltx <"$TRAFFIC_DIR/$name.last"
+    (( rx < lrx )) && lrx=0; (( tx < ltx )) && ltx=0          # counters reset (reboot/restart)
+    up=$(( rx - lrx )); down=$(( tx - ltx ))
+    echo "$rx $tx" >"$TRAFFIC_DIR/$name.last"
+    # rolling 7-day hourly average upload BEFORE adding this sample
+    avg=$( { tail -n 168 "$TRAFFIC_DIR/$name.csv" 2>/dev/null || true; } | awk -F, '{s+=$2; n++} END{print (n? int(s/n) : 0)}')
+    echo "$now,$up,$down" >>"$TRAFFIC_DIR/$name.csv"
+    n=$(wc -l <"$TRAFFIC_DIR/$name.csv")
+    (( n > 2000 )) && { tail -n 1500 "$TRAFFIC_DIR/$name.csv" >"$TRAFFIC_DIR/$name.csv.t"; mv "$TRAFFIC_DIR/$name.csv.t" "$TRAFFIC_DIR/$name.csv"; }
+
+    local reason=""
+    (( up > thr )) && reason="uploaded $(( up / MB )) MB in the last hour (limit ${UPLOAD_ALERT_MB} MB)"
+    if [[ -z $reason ]] && (( up > 50 * MB && avg > 0 && up > 8 * avg )); then
+      reason="uploaded $(( up / MB )) MB — $(( up / avg ))x its normal hourly amount"
+    fi
+    if [[ -n $reason ]]; then
+      logger -t secbox "upload anomaly: $name $reason" || true
+      echo "$(date '+%F %H:%M') $name: $reason" >>"$TRAFFIC_DIR/anomalies.log"
+      if [[ $AUTO_QUARANTINE == yes ]] && ! grep -qw "$name" <<<"${QUARANTINE//,/ }"; then
+        quarantine_set "$name" on
+        notify "SecBox $(host): $name QUARANTINED" urgent "rotating_light,lock" \
+          "Possible data leak: $name $reason. Its internet access is cut. Check it, then release: sudo secbox release $name"
+      else
+        notify "SecBox $(host): unusual upload from $name" high "warning,outbox_tray" \
+          "$name $reason. Check: sudo secbox traffic $name   Cut it off: sudo secbox quarantine $name"
+      fi
+    fi
+  done < <(wg show wg0 transfer)
+  dns_tunnel_scan || true
+  ips_alert_scan || true
+}
+
+# DNS tunnelling: malware/exfiltration tools hide data in long random sub-domain lookups
+# (e.g. 4f1c9a...e2.17.evil.com). Flag a device that, within the last hour, looked up many
+# distinct names under one domain whose first label is long and random-looking.
+DNS_TUNNEL_NAMES=${DNS_TUNNEL_NAMES:-100}   # distinct long names per domain per hour
+dns_tunnel_scan() {
+  [[ $DNS_LOGGING == yes ]] || return 0
+  local f name ip line dom cnt
+  declare -A DEV
+  for f in "$CLIENT_DIR"/*.conf; do
+    [[ -e $f ]] || continue
+    name=$(basename "$f" .conf); ip=$(dev_ip4 "$name"); [[ -n $ip ]] && DEV[$ip]=$name
+    ip=$(dev_ip6 "$name"); [[ -n $ip ]] && DEV[$ip]=$name
+  done
+  install -d -m 700 "$TRAFFIC_DIR"
+  while read -r ip dom cnt; do
+    name=${DEV[$ip]:-$ip}
+    grep -qF "$(date '+%F %H') $name: dns tunnel $dom" "$TRAFFIC_DIR/anomalies.log" 2>/dev/null && continue   # once per hour
+    line="dns tunnel $dom: $cnt random-looking look-ups in the last hour (possible data exfiltration or malware command channel)"
+    logger -t secbox "dns anomaly: $name $line" || true
+    echo "$(date '+%F %H:%M') $name: $line" >>"$TRAFFIC_DIR/anomalies.log"
+    echo "$name: $line"
+    if [[ $AUTO_QUARANTINE == yes ]] && ! grep -qw "$name" <<<"${QUARANTINE//,/ }" && [[ -f $CLIENT_DIR/$name.conf ]]; then
+      quarantine_set "$name" on
+      notify "SecBox $(host): $name QUARANTINED" urgent "rotating_light,lock" \
+        "Possible DNS tunnelling: $name made $cnt random-looking look-ups under $dom. Its internet access is cut. Check it, then: sudo secbox release $name"
+    else
+      notify "SecBox $(host): possible DNS tunnelling from $name" high "warning,detective" \
+        "$name made $cnt random-looking look-ups under $dom in the last hour. Block the domain: sudo secbox block $dom   Cut the device off: sudo secbox quarantine $name"
+    fi
+  done < <(dns_queries 1 | awk -v min="$DNS_TUNNEL_NAMES" '
+      { ip=$1; q=$2; n=split(q, p, ".")
+        if (n < 3 || length(p[1]) < 20 || p[1] !~ /[0-9]/) next
+        dom = (n>=3 && p[n-1] ~ /^(com|net|org|gov|edu|co|ac)$/ && length(p[n])==2 && n>=4) ? p[n-2]"."p[n-1]"."p[n] : p[n-1]"."p[n]
+        k = ip SUBSEP dom; if (!((k, q) in seen)) { seen[k, q]=1; c[k]++ } }
+      END { for (k in c) if (c[k] >= min) { split(k, a, SUBSEP); print a[1], a[2], c[k] } }')
+}
+
+sum_traffic() { # device hours -> "upbytes downbytes peakup"
+  awk -F, -v since=$(( $(date +%s) - $2 * 3600 )) \
+    '$1>=since {u+=$2; d+=$3; if ($2>p) p=$2} END{printf "%d %d %d\n", u, d, p}' \
+    "$TRAFFIC_DIR/$1.csv" 2>/dev/null || echo "0 0 0"
+}
+hb() { numfmt --to=iec --suffix=B "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
+
+# DNS activity from the resolver log: "<ip> <qname>" lines and blocked "<ip> <qname>"
+dns_queries() { # hours [ip]
+  [[ $DNS_LOGGING == yes ]] || return 0
+  journalctl -q -u unbound --since "-$1h" -o cat --no-pager 2>/dev/null \
+    | awk -v want="${2:-}" '
+        /info: / {
+          for (i=1;i<=NF;i++) if ($i=="info:") break
+          ip=$(i+1); q=$(i+2)
+          if (ip ~ /^(10\.|fd)/ && q ~ /\.$/ && (want=="" || ip==want)) { sub(/\.$/,"",q); print ip, tolower(q) }
+        }' || true
+}
+dns_blocked() { # hours [ip]
+  journalctl -q -u unbound --since "-$1h" -o cat --no-pager 2>/dev/null \
+    | awk -v want="${2:-}" '
+        /always_nxdomain|always_refuse|always_null/ {
+          for (i=1;i<=NF;i++) if ($i ~ /@[0-9]+$/) { split($i,a,"@"); ip=a[1]; q=$(i+1); break }
+          if (ip ~ /^(10\.|fd)/ && (want=="" || ip==want)) { sub(/\.$/,"",q); print ip, tolower(q) }
+        }' || true
+}
+base_domain() { awk '{n=split($0,p,"."); if (n>=3 && (p[n-1] ~ /^(com|net|org|gov|edu|co|ac)$/) && length(p[n])==2) print p[n-2]"."p[n-1]"."p[n]; else if (n>=2) print p[n-1]"."p[n]; else print $0}'; }
+
+traffic_summary_line() {
+  local f name up down peak total_up=0 top="" topv=0
+  for f in "$CLIENT_DIR"/*.conf; do
+    [[ -e $f ]] || continue
+    name=$(basename "$f" .conf)
+    read -r up down peak < <(sum_traffic "$name" 24)
+    total_up=$(( total_up + up ))
+    (( up > topv )) && { topv=$up; top=$name; }
+  done
+  local anomalies; anomalies=$(grep -c "^$(date '+%F')" "$TRAFFIC_DIR/anomalies.log" 2>/dev/null || true)
+  echo "Uploads (24h): $(hb $total_up) total${top:+, most from $top ($(hb $topv))} | upload alerts today: ${anomalies:-0} | quarantined: ${QUARANTINE:-none}"
+}
+
+update_seen_domains() {
+  local f name ip
+  install -d -m 700 "$TRAFFIC_DIR"
+  for f in "$CLIENT_DIR"/*.conf; do
+    [[ -e $f ]] || continue
+    name=$(basename "$f" .conf); ip=$(dev_ip4 "$name")
+    { cat "$TRAFFIC_DIR/$name.seen" 2>/dev/null || true; dns_queries 25 "$ip" | awk '{print $2}' | base_domain; } \
+      | sort -u >"$TRAFFIC_DIR/$name.seen.t" && mv "$TRAFFIC_DIR/$name.seen.t" "$TRAFFIC_DIR/$name.seen"
+  done
+}
+
+cmd_traffic() {
+  need_root traffic; load_env
+  local dev=${1:-} hours=${2:-24} f name up down peak ip q b a
+  [[ $hours =~ ^[0-9]+$ ]] || die "hours must be a number"
+  if [[ -z $dev ]]; then
+    echo "DATA LEAVING YOUR DEVICES — last ${hours}h   (upload = data sent out by the device)"
+    echo
+    printf '%-18s %10s %10s %12s %9s %9s %8s %s\n' DEVICE UPLOAD DOWNLOAD "PEAK UP/HR" LOOKUPS BLOCKED IPS STATE
+    local tq tb ta; tq=$(mktemp); tb=$(mktemp); ta=$(mktemp)
+    dns_queries "$hours" >"$tq"; dns_blocked "$hours" >"$tb"; ips_alerts "$hours" >"$ta"
+    for f in "$CLIENT_DIR"/*.conf; do
+      [[ -e $f ]] || continue
+      name=$(basename "$f" .conf); ip=$(dev_ip4 "$name")
+      read -r up down peak < <(sum_traffic "$name" "$hours")
+      q=$(awk -v i="$ip" '$1==i' "$tq" | wc -l); b=$(awk -v i="$ip" '$1==i' "$tb" | wc -l)
+      a=$(awk -v i="$ip" '$4==i || $6 ~ "^"i":"' "$ta" | wc -l)
+      local st=ok; grep -qw "$name" <<<"${QUARANTINE//,/ }" && st=QUARANTINED
+      printf '%-18s %10s %10s %12s %9s %9s %8s %s\n' "$name" "$(hb "$up")" "$(hb "$down")" "$(hb "$peak")" "$q" "$b" "$a" "$st"
+    done
+    rm -f "$tq" "$tb" "$ta"
+    echo
+    echo "Upload alerts (last 10):"; tail -n 10 "$TRAFFIC_DIR/anomalies.log" 2>/dev/null | sed 's/^/  /' || true
+    [[ -s $TRAFFIC_DIR/anomalies.log ]] || echo "  none"
+    echo
+    echo "Details for one device:  sudo secbox traffic <device> [hours]"
+    return 0
+  fi
+  valid_name "$dev"; [[ -f $CLIENT_DIR/$dev.conf ]] || die "no device named '$dev'"
+  ip=$(dev_ip4 "$dev")
+  read -r up down peak < <(sum_traffic "$dev" "$hours")
+  echo "DATA FLOW REPORT: $dev ($ip) — last ${hours}h"
+  grep -qw "$dev" <<<"${QUARANTINE//,/ }" && echo "*** THIS DEVICE IS QUARANTINED (no internet) — release: sudo secbox release $dev ***"
+  echo
+  echo "Sent out (upload): $(hb "$up")    Received: $(hb "$down")    Busiest hour upload: $(hb "$peak")"
+  echo
+  if [[ $DNS_LOGGING == yes ]]; then
+    local tmp; tmp=$(mktemp)
+    dns_queries "$hours" "$ip" | awk '{print $2}' >"$tmp"
+    echo "Services contacted (by lookups) — top 20:"
+    base_domain <"$tmp" | sort | uniq -c | sort -rn | head -20 | awk '{printf "  %7d  %s\n", $1, $2}'
+    echo
+    echo "NEW destinations never seen from this device before:"
+    if [[ -s $TRAFFIC_DIR/$dev.seen ]]; then
+      base_domain <"$tmp" | sort -u | comm -23 - "$TRAFFIC_DIR/$dev.seen" | head -25 | sed 's/^/  + /'
+    else
+      echo "  (baseline builds after the first daily report)"
+    fi
+    echo
+    echo "Blocked (trackers / telemetry / malware / bypass attempts) — top 15:"
+    dns_blocked "$hours" "$ip" | awk '{print $2}' | sort | uniq -c | sort -rn | head -15 | awk '{printf "  %7d  %s\n", $1, $2}'
+    rm -f "$tmp"
+  else
+    echo "(DNS activity logging is off — turn on: sudo secbox set DNS_LOGGING yes)"
+  fi
+  if [[ $IPS_MODE != off ]]; then
+    echo
+    echo "Encrypted connections by server name (TLS SNI) — top 15:"
+    ips_tls "$hours" "$ip" | sort | uniq -c | sort -rn | head -15 | awk '{printf "  %7d  %s\n", $1, $2}'
+    echo
+    echo "Intrusion-prevention events:"
+    ips_alerts "$hours" "$ip" | tail -15 | sed 's/^/  /'
+  fi
+  echo
+  echo "Hourly upload (last 24 samples):"
+  tail -n 24 "$TRAFFIC_DIR/$dev.csv" 2>/dev/null | while IFS=, read -r t u d; do
+    printf '  %s  up %8s  down %8s\n' "$(date -d "@$t" '+%a %H:%M')" "$(hb "$u")" "$(hb "$d")"
+  done || true
+}
+
+# ----------------------------------------------------------------------------- quarantine
+quarantine_set() { # name on|off
+  local list=" ${QUARANTINE//,/ } " name=$1
+  list=${list// $name / }
+  [[ $2 == on ]] && list+=" $name"
+  list=$(echo $list | tr ' ' ',')
+  set_env QUARANTINE "$list"; load_env; cmd_firewall --quiet
+  conntrack -D -s "$(dev_ip4 "$name")" >/dev/null 2>&1 || true
+  logger -t secbox "quarantine $2: $name" || true
+}
+cmd_quarantine() {
+  need_root quarantine; load_env
+  local n=${1:-}; valid_name "$n"; [[ -f $CLIENT_DIR/$n.conf ]] || die "no device named '$n'"
+  with_lock; quarantine_set "$n" on
+  info "'$n' is QUARANTINED: all its internet traffic is blocked (it stays connected so you can investigate)."
+  echo "Release when safe:  sudo secbox release $n"
+}
+cmd_release() {
+  need_root release; load_env
+  local n=${1:-}; valid_name "$n"
+  with_lock; quarantine_set "$n" off
+  info "'$n' released — internet access restored."
+}
+
+# ----------------------------------------------------------------------------- intrusion prevention (Suricata)
+EVE="${SECBOX_EVE:-/var/log/suricata/eve.json}"
+eve_recent() { # hours -> recent eve lines (bounded)
+  [[ -f $EVE ]] || return 0
+  local since; since=$(date -u -d "-$1 hours" '+%Y-%m-%dT%H:%M:%S')
+  { zcat -f "$EVE".1 2>/dev/null || true; cat "$EVE" 2>/dev/null || true; } | tail -n 400000 \
+    | jq -Rc --arg s "$since" 'fromjson? | select(.timestamp >= $s)' 2>/dev/null || true
+}
+ips_alerts() { # hours [ip]
+  [[ -f $EVE ]] || return 0
+  eve_recent "$1" | jq -r --arg ip "${2:-}" 'select(.event_type=="alert") | select($ip=="" or .src_ip==$ip or .dest_ip==$ip)
+    | "\(.timestamp[0:16]) \(if .alert.action=="blocked" then "BLOCKED" else "alert" end) sev\(.alert.severity) \(.src_ip) -> \(.dest_ip):\(.dest_port // "") \(.alert.signature)"' 2>/dev/null || true
+}
+ips_tls() { { eve_recent "$1" | jq -r --arg ip "$2" 'select(.event_type=="tls" and .src_ip==$ip) | .tls.sni // empty' 2>/dev/null || true; } | base_domain; }
+
+ips_alert_scan() { # notify about new serious IPS events since last scan
+  [[ $IPS_MODE != off && -f $EVE ]] || return 0
+  local last now new
+  last=$(cat "$STATE_DIR/ips-last-scan" 2>/dev/null || date -u -d '-1 hour' '+%Y-%m-%dT%H:%M:%S')
+  now=$(date -u '+%Y-%m-%dT%H:%M:%S')
+  new=$( { tail -n 200000 "$EVE" || true; } | jq -Rr --arg s "$last" 'fromjson? | select(.event_type=="alert" and .timestamp >= $s and .alert.severity <= 2)
+        | "\(.alert.action) \(.src_ip) \(.dest_ip) \(.alert.signature)"' 2>/dev/null | sort | uniq -c | sort -rn | head -8 || true)
+  echo "$now" >"$STATE_DIR/ips-last-scan"
+  [[ -n $new ]] || return 0
+  local msg="" c act src dst sig
+  while read -r c act src dst sig; do
+    msg+="$c× ${act^^} on $(ip_to_dev "$(vpn_side "$src" "$dst")"): $sig"$'\n'
+  done <<<"$new"
+  notify "SecBox $(host): intrusion prevention events" high "shield,no_entry" "$msg"
+}
+
+ips_rules_update() {
+  command -v suricata-update >/dev/null || { warn "suricata-update not installed"; return 1; }
+  if [[ $IPS_MODE == ips ]]; then cp /etc/secbox/ips-drop.conf /etc/suricata/drop.conf
+  else : >/etc/suricata/drop.conf; fi
+  suricata-update --quiet --drop-conf /etc/suricata/drop.conf || return 1
+  systemctl reload secbox-ips 2>/dev/null || systemctl restart secbox-ips
+}
+
+cmd_ips() {
+  need_root ips; load_env
+  case ${1:-status} in
+    status)
+      echo "Intrusion prevention mode: $IPS_MODE   (ips = block threats, ids = alert only, off)"
+      systemctl is-active secbox-ips 2>/dev/null | sed 's/^/Engine: /' || true
+      [[ -f /var/lib/suricata/rules/suricata.rules ]] && \
+        echo "Rules loaded: $(grep -c '^alert\|^drop' /var/lib/suricata/rules/suricata.rules) (blocking: $(grep -c '^drop' /var/lib/suricata/rules/suricata.rules))"
+      echo "Last 24h events: $(ips_alerts 24 | wc -l)" ;;
+    alerts) local h=${2:-24}; ips_alerts "$h" | tail -50 | while read -r l; do
+              ip=$(vpn_side "$(awk '{print $4}' <<<"$l")" "$(awk '{print $6}' <<<"$l" | sed 's/:[0-9]*$//')"); echo "$(ip_to_dev "$ip") | $l"; done ;;
+    update) info "Updating threat signatures (Emerging Threats Open)..."; ips_rules_update && info "Rules updated and reloaded." ;;
+    ips|ids|off)
+      if [[ $1 != off ]]; then
+        command -v suricata >/dev/null || die "Suricata is not installed (needs a server with 2 GB+ RAM). Re-run the installer after upgrading the plan."
+      fi
+      set_env IPS_MODE "$1"; load_env
+      if [[ $1 == off ]]; then systemctl disable --now secbox-ips >/dev/null 2>&1 || true
+      else systemctl enable secbox-ips >/dev/null 2>&1; ips_rules_update || warn "rule update failed"; systemctl restart secbox-ips; fi
+      cmd_firewall --quiet
+      info "Intrusion prevention set to: $1" ;;
+    *) die "usage: secbox ips status|alerts [hours]|update|ips|ids|off" ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------- privacy level & settings
+cmd_privacy() {
+  need_root privacy; load_env
+  local lvl=${1:-}
+  case $lvl in
+    "") echo "Privacy level: $PRIVACY_LEVEL"
+        cat <<'EOF'
+  standard  ads + malware + phishing (smallest, safest)                     ~100k domains
+  strict    + trackers, analytics, device/OS telemetry (Windows, Apple,
+              Samsung, Xiaomi, Amazon, TikTok, smart TVs...) + DoH bypass   ~300k   needs 2 GB RAM
+  max       aggressive: + more trackers, VPN/proxy bypass services
+              (may break some apps; use 'secbox allow' to fix)              ~450k   needs 2 GB RAM
+Change: sudo secbox privacy strict
+EOF
+        return 0 ;;
+    standard|strict|max) ;;
+    *) die "usage: secbox privacy standard|strict|max" ;;
+  esac
+  local mem; mem=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
+  [[ $lvl != standard ]] && (( mem < 1800 )) && die "'$lvl' needs a 2 GB RAM server (this one has ${mem} MB). Upgrade the Vultr plan first."
+  local old=$PRIVACY_LEVEL
+  set_env PRIVACY_LEVEL "$lvl"; load_env
+  if ! ( cmd_blocklist_update ); then set_env PRIVACY_LEVEL "$old"; die "update failed; kept level '$old'"; fi
+}
+
+cmd_set() {
+  need_root set; load_env
+  local k=${1:-} v=${2:-}
+  case $k in
+    UPLOAD_ALERT_MB) [[ $v =~ ^[0-9]+$ && $v -ge 10 ]] || die "UPLOAD_ALERT_MB must be a number >= 10" ;;
+    CT_LIMIT_PER_DEVICE) [[ $v =~ ^[0-9]+$ && $v -ge 256 && $v -le 65536 ]] || die "CT_LIMIT_PER_DEVICE must be a number from 256 to 65536" ;;
+    AUTO_QUARANTINE|DOH_BLOCK|DNS_LOGGING|MODULE_LOCK|SMTP_BLOCK) [[ $v == yes || $v == no ]] || die "$k must be yes or no" ;;
+    *) die "settable: UPLOAD_ALERT_MB <n> | CT_LIMIT_PER_DEVICE <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no)" ;;
+  esac
+  set_env "$k" "$v"; load_env
+  case $k in
+    DOH_BLOCK|SMTP_BLOCK|CT_LIMIT_PER_DEVICE) cmd_firewall --quiet ;;
+    DNS_LOGGING) apply_dns_logging ;;
+    MODULE_LOCK) [[ $v == yes ]] && echo "Takes effect at the next reboot (kernel module loading is then locked until the following reboot)."
+                 [[ $v == no && $(sysctl -n kernel.modules_disabled) == 1 ]] && echo "Module loading stays locked until the next reboot." ;;
+  esac
+  info "$k = $v"
+}
+
+apply_dns_logging() {
+  local f=/etc/unbound/unbound.conf.d/secbox-logging.conf
+  if [[ $DNS_LOGGING == yes ]]; then
+    printf 'server:\n  log-queries: yes\n  log-local-actions: yes\n  log-servfail: yes\n' >"$f"
+  else
+    printf 'server:\n  log-queries: no\n  log-local-actions: no\n' >"$f"
+  fi
+  chmod 644 "$f"
+  unbound-checkconf >/dev/null && systemctl restart unbound
+}
+
+# ----------------------------------------------------------------------------- QA: self-test
+ST_FAIL=0
+st_check() { # label function [args]
+  local label=$1; shift
+  if "$@" >/dev/null 2>&1; then printf '  [PASS] %s\n' "$label"
+  else printf '  [FAIL] %s\n' "$label"; ST_FAIL=$((ST_FAIL+1)); fi
+}
+# has: like "grep -q" but reads all input, so "set -o pipefail" never sees SIGPIPE from the writer
+has() { grep "$@" >/dev/null; }
+t_svc()     { systemctl is-active --quiet "$1"; }
+t_wg()      { [[ $(wg show wg0 listen-port) == "$WG_PORT" ]]; }
+t_fw()      { nft list chain inet secbox input | has 'policy drop'; }
+t_fw_ssh()  {
+  if [[ $SSH_PUBLIC == no ]]; then ! nft list chain inet secbox input | has "iifname \"${WAN_IF}\" tcp dport ${SSH_PORT} accept"
+  else nft list chain inet secbox input | has "iifname \"${WAN_IF}\" tcp dport ${SSH_PORT} accept"; fi
+}
+t_nat()     { nft list chain inet secbox postrouting | has masquerade; }
+t_dns()     { [[ -n $(dig +short +time=3 +tries=1 @127.0.0.1 archive.ubuntu.com A) ]]; }
+t_block()   {
+  local d; d=$(awk -F'"' '/local-zone/{print $2; exit}' "$UNBOUND_BLOCKLIST")
+  [[ -n $d ]] && dig +time=3 +tries=1 @127.0.0.1 "$d" A | has 'status: NXDOMAIN'
+}
+t_dnssec()  { dig +time=5 +tries=1 @127.0.0.1 dnssec-failed.org A | has 'status: SERVFAIL'; }
+t_ssh()     { sshd -t && sshd -T | has -ix 'passwordauthentication no' && sshd -T | has -ix 'permitrootlogin no'; }
+t_f2b()     { fail2ban-client status sshd; }
+t_audit()   { auditctl -l | has secbox_vpn; }
+t_aa()      { aa-enabled -q || [[ $(cat /sys/module/apparmor/parameters/enabled) == Y ]]; }
+t_uu()      { apt-config dump | has 'APT::Periodic::Unattended-Upgrade "1"'; }
+t_fwd()     { [[ $(sysctl -n net.ipv4.ip_forward) == 1 ]]; }
+t_time()    { chronyc tracking | has 'Leap status *: Normal'; }
+t_disk()    { (( $(df --output=pcent / | tail -1 | tr -dc '0-9') < 90 )); }
+t_backup()  { [[ -n $(find "$BACKUP_DIR" -name '*.gpg' -mtime -2 | head -1) ]]; }
+t_perms()   { [[ $(stat -c %a "$WG_DIR/server.key") == 600 && $(stat -c %a "$ENV_FILE") == 600 ]]; }
+t_canary()  { dig +time=3 +tries=1 @127.0.0.1 use-application-dns.net A | has 'status: NXDOMAIN'; }
+t_ips()     { systemctl is-active --quiet secbox-ips && nft list chain inet secbox ips_inline | has queue; }
+t_doh()     { nft list chain inet secbox forward | has '@doh4'; }
+t_quar()    { nft list set inet secbox quarantine4 >/dev/null; }
+t_dnslog()  { journalctl -q -u unbound --since -2h -o cat | has 'info: 1'; }
+t_flowg()   { systemctl is-active --quiet secbox-flowguard.timer; }
+t_listsz()  { local n; n=$(cat "$STATE_DIR/blocklist-count"); case $PRIVACY_LEVEL in standard) (( n > 20000 ));; *) (( n > 100000 ));; esac; }
+t_seal()    { [[ -s $SEAL_FILE && -z $(tamper_check) && -z $(peer_check) ]]; }
+t_fwseal()  { [[ -s $FW_SEAL && $(fw_fingerprint) == "$(cat "$FW_SEAL")" ]]; }
+t_journal() { journal_verify; }
+t_auditlk() { auditctl -s | has -x 'enabled 2'; }
+t_aide()    { [[ -s /var/lib/aide/aide.db ]]; }
+t_hostdns() { [[ $(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf) == 127.0.0.1 ]]; }
+t_modlock() { systemctl is-active --quiet secbox-modlock.service || return 0; [[ $(sysctl -n kernel.modules_disabled) == 1 ]]; }
+t_modbl()   { modprobe -n -v sctp 2>&1 | has 'install /bin/false'; }
+t_loginal() { has secbox-login-alert /etc/pam.d/sshd && has secbox-login-alert /etc/pam.d/login; }
+t_shm()     { findmnt -no OPTIONS /dev/shm | has noexec; }
+t_wdog()    { [[ -z $(watchdog_timers) ]]; }
+t_timers()  { systemctl is-active --quiet secbox-health.timer && systemctl is-active --quiet secbox-daily.timer \
+              && systemctl is-active --quiet secbox-weekly.timer; }
+
+cmd_selftest() {
+  need_root selftest; load_env
+  install -d -m 700 "$STATE_DIR"
+  ST_FAIL=0
+  local out s
+  out=$(
+    echo "SecBox self-test  —  $(date -u '+%F %T UTC')"
+    echo
+    echo "Services"
+    for s in "${SERVICES[@]}"; do st_check "$s running" t_svc "$s"; done
+    st_check "scheduled checks (health/daily/weekly) active" t_timers
+    echo "VPN & firewall"
+    st_check "WireGuard listening on UDP $WG_PORT" t_wg
+    st_check "firewall loaded with default-deny" t_fw
+    st_check "firewall matches SSH setting (public: $SSH_PUBLIC)" t_fw_ssh
+    st_check "VPN traffic routed to internet (NAT + forwarding)" t_nat
+    st_check "IP forwarding enabled" t_fwd
+    echo "DNS protection"
+    st_check "private DNS resolver answers" t_dns
+    st_check "blocklist actively blocking" t_block
+    st_check "DNSSEC rejects forged answers" t_dnssec
+    st_check "privacy blocklist size matches level ($PRIVACY_LEVEL)" t_listsz
+    st_check "browser/iCloud DNS bypass disabled (canary domains)" t_canary
+    echo "Data-leak protection"
+    [[ $DOH_BLOCK == yes ]] && st_check "encrypted-DNS (DoH/DoT) bypass blocked" t_doh
+    st_check "device quarantine ready" t_quar
+    st_check "hourly upload monitor scheduled" t_flowg
+    [[ $DNS_LOGGING == yes ]] && st_check "per-device DNS activity being recorded" t_dnslog
+    [[ $IPS_MODE != off ]] && st_check "intrusion prevention inspecting traffic ($IPS_MODE)" t_ips
+    echo "Access & integrity"
+    st_check "SSH: keys only, no root login, config valid" t_ssh
+    st_check "fail2ban guarding SSH" t_f2b
+    st_check "audit rules loaded" t_audit
+    st_check "AppArmor enabled" t_aa
+    st_check "secret files locked down (600)" t_perms
+    st_check "AIDE file-integrity baseline present" t_aide
+    st_check "audit rules locked (immutable until reboot)" t_auditlk
+    echo "Self-protection"
+    st_check "tamper seal intact (files, keys, cron, startup, SUID, root accounts, VPN peers)" t_seal
+    st_check "firewall unchanged since SecBox applied it" t_fwseal
+    st_check "monitoring watchdog: all SecBox timers enabled" t_wdog
+    [[ -s $JOURNAL_KEY ]] && st_check "system logs sealed and verified (forward-secure)" t_journal
+    st_check "login alerts for SSH and console logins" t_loginal
+    st_check "server itself uses SecBox's filtered DNS" t_hostdns
+    st_check "unused risky kernel modules blocked (e.g. sctp)" t_modbl
+    st_check "/dev/shm mounted noexec" t_shm
+    [[ $MODULE_LOCK == yes ]] && st_check "kernel module loading locked (rootkit protection)" t_modlock
+    st_check "no programs run from /tmp, /var/tmp, /home (Essential Eight app control)" noexec_mounts_ok
+    echo "Availability"
+    st_check "automatic security updates on" t_uu
+    st_check "clock synchronised" t_time
+    st_check "disk below 90%" t_disk
+    st_check "encrypted backup in last 2 days" t_backup
+    echo
+    if (( ST_FAIL == 0 )); then echo "RESULT: ALL CHECKS PASSED"
+    else echo "RESULT: $ST_FAIL CHECK(S) FAILED — see [FAIL] lines above"; fi
+  )
+  echo "$out" >"$STATE_DIR/selftest-last.txt"
+  [[ ${1:-} == --quiet ]] || echo "$out"
+  grep -q 'ALL CHECKS PASSED' <<<"$out"
+}
+
+# ----------------------------------------------------------------------------- QA: updates
+cmd_update() {
+  need_root update; load_env
+  local pre post new n ans
+  info "QA 1/5  Self-test BEFORE changes"
+  cmd_selftest --quiet || true
+  pre=$(grep '\[FAIL\]' "$STATE_DIR/selftest-last.txt" || true)
+  [[ -n $pre ]] && { echo "  Already failing before update:"; echo "$pre"; }
+
+  info "QA 2/5  Safety backup of configuration"
+  cmd_backup --quiet || die "backup failed — update cancelled, nothing changed"
+  echo "  saved: $(ls -1t "$BACKUP_DIR"/*.gpg | head -1)"
+
+  info "QA 3/5  Checking for updates"
+  apt-get -q -o DPkg::Lock::Timeout=300 update >/dev/null
+  n=$(apt-get -s full-upgrade 2>/dev/null | grep -c '^Inst ' || true)
+  if (( n == 0 )); then info "System is already fully up to date."; return 0; fi
+  echo "  $n package(s) can be updated:"
+  apt list --upgradable 2>/dev/null | tail -n +2 | cut -d/ -f1 | head -40 | sed 's/^/    - /'
+  echo "  TIP: for big updates, take a Vultr snapshot first (Vultr dashboard -> server -> Snapshots)."
+  if [[ ${1:-} != --yes ]]; then
+    read -rp "  Install these updates now? [y/N] " ans
+    [[ $ans == [yY]* ]] || { echo "  Cancelled. Nothing changed."; return 0; }
+  fi
+
+  info "QA 4/5  Installing updates"
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y -q -o DPkg::Lock::Timeout=300 \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
+
+  info "QA 5/5  Self-test AFTER changes"
+  cmd_selftest --quiet || true
+  post=$(grep '\[FAIL\]' "$STATE_DIR/selftest-last.txt" || true)
+  new=$(comm -13 <(sort <<<"$pre") <(sort <<<"$post") | sed '/^$/d')
+  echo
+  if [[ -n $new ]]; then
+    echo "QA FAILED — these checks broke during the update:"
+    echo "$new"
+    echo
+    echo "Roll back settings:  sudo secbox restore   (pick the backup from step 2)"
+    echo "Roll back packages:  restore your Vultr snapshot"
+    notify "SecBox $(host): update QA FAILED" high "x" "Broken after update: $new"
+    return 1
+  fi
+  echo "QA PASSED — updates installed and every check that passed before still passes."
+  [[ -f /var/run/reboot-required ]] && echo "A reboot is needed to finish (kernel/system update):  sudo reboot"
+  logger -t secbox "update QA passed ($n packages)" || true
+}
+
+# ----------------------------------------------------------------------------- backups & restore
+cmd_backups() {
+  need_root backups
+  local f
+  shopt -s nullglob
+  local files=("$BACKUP_DIR"/*.gpg)
+  (( ${#files[@]} )) || { echo "no backups yet (run: sudo secbox backup)"; return 0; }
+  for f in $(ls -1t "${files[@]}"); do
+    printf '%-60s %8s  %s\n' "$(basename "$f")" "$(du -h "$f" | cut -f1)" "$(date -r "$f" '+%F %H:%M')"
+  done
+}
+
+cmd_restore() {
+  need_root restore; load_env
+  local f=${1:-} tmp
+  if [[ -z $f ]]; then
+    f=$(ls -1t "$BACKUP_DIR"/*.gpg 2>/dev/null | head -1)
+    [[ -n $f ]] || die "no backups found"
+  fi
+  [[ $f == */* ]] || f="$BACKUP_DIR/$f"
+  [[ -f $f ]] || die "backup not found: $f"
+  echo "Restore SecBox settings from: $(basename "$f")"
+  echo "This replaces VPN keys/devices, firewall, DNS, SSH and fail2ban settings with the backup's versions."
+  if [[ ${2:-} != --yes ]]; then
+    local ans; read -rp "Type RESTORE to continue: " ans
+    [[ $ans == RESTORE ]] || { echo "Cancelled."; return 0; }
+  fi
+  tmp=$(mktemp)
+  gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$ETC_DIR/backup.key" -d "$f" >"$tmp" \
+    || { rm -f "$tmp"; die "cannot decrypt (was it made on another server? decrypt manually with your backup passphrase)"; }
+  if ! backup_paths_ok "$tmp"; then
+    rm -f "$tmp"; die "backup contains unexpected paths — refusing to restore"
+  fi
+  info "Taking a safety backup of the current settings first"
+  cmd_backup --quiet || warn "pre-restore backup failed"
+  tar -C / -xzf "$tmp"; rm -f "$tmp"
+  load_env
+  cmd_firewall --quiet
+  systemctl restart wg-quick@wg0 unbound fail2ban || true
+  if sshd -t; then systemctl restart ssh; else warn "restored SSH config is invalid; SSH NOT restarted"; fi
+  info "Restored. Running QA self-test:"
+  cmd_selftest || true
+}
+
+# ----------------------------------------------------------------------------- security events
+cmd_events() {
+  need_root events; load_env
+  echo "SECURITY EVENTS  —  $(date -u '+%F %T UTC')"
+  echo
+  echo "== Successful SSH logins (last 24h)"
+  journalctl -q -u ssh --since "-24h" --no-pager 2>/dev/null | grep -E 'Accepted (publickey|password)' \
+    | awk '{for(i=1;i<=NF;i++){if($i=="for")u=$(i+1); if($i=="from")ip=$(i+1)}; print "  " $1" "$2" "$3"  user="u"  from="ip}' \
+    | tail -20 || true
+  echo
+  echo "== Failed / rejected SSH attempts (last 24h): $(journalctl -q -u ssh --since '-24h' --no-pager 2>/dev/null \
+        | grep -cE 'Invalid user|Failed |authentication failure|Connection closed by authenticating' || true)"
+  echo
+  echo "== Attackers banned by fail2ban"
+  fail2ban-client status sshd 2>/dev/null | grep -E 'Currently banned|Total banned|Banned IP' | sed 's/^[ |`-]*/  /' || true
+  grep -h ' Ban ' /var/log/fail2ban.log 2>/dev/null | tail -10 | awk '{print "  " $1" "$2"  " $NF}' || true
+  echo
+  echo "== Admin (sudo) activity — last 10"
+  grep -E 'COMMAND=' /var/log/sudo.log 2>/dev/null | tail -10 | sed 's/^/  /' || echo "  none"
+  echo
+  echo "== Protected-file changes recorded by audit (today)"
+  aureport -k --summary -ts today -i 2>/dev/null | sed -n '5,25p' | sed 's/^/  /' || echo "  none"
+  echo
+  echo "== VPN device changes (last 30 days)"
+  journalctl -q -t secbox --since "-30d" --no-pager 2>/dev/null | grep -E 'device (added|removed)' \
+    | awk '{$4=""; print "  " $0}' | tail -15 || true
+  echo
+  echo "== Alerts raised (last 7 days)"
+  journalctl -q -t secbox --since "-7d" --no-pager 2>/dev/null | grep 'ALERT' | tail -15 | sed 's/^/  /' || true
+  echo
+  echo "== Blocked connection attempts at the firewall (last hour, sampled): $(journalctl -q -k --since '-1h' --no-pager 2>/dev/null | grep -c 'secbox-drop' || true)"
+}
+
+# ----------------------------------------------------------------------------- dispatch
+main() {
+  local cmd=${1:-help}; shift || true
+  case $cmd in
+    add)              cmd_add "$@" ;;
+    show)             cmd_show "$@" ;;
+    qr)               cmd_qr "$@" ;;
+    export)           cmd_export "$@" ;;
+    forget-key)       cmd_forget_key "$@" ;;
+    remove|revoke)    cmd_remove "$@" ;;
+    list|ls)          cmd_list "$@" ;;
+    status)           cmd_status "$@" ;;
+    firewall)         cmd_firewall "$@" ;;
+    ssh-vpn-only)     cmd_ssh_vpn_only "$@" ;;
+    isolation)        cmd_isolation "$@" ;;
+    blocklist-update) cmd_blocklist_update "$@" ;;
+    allow)            cmd_allow "$@" ;;
+    block)            cmd_block "$@" ;;
+    health)           cmd_health "$@" ;;
+    daily)            cmd_daily "$@" ;;
+    weekly)           cmd_weekly "$@" ;;
+    audit)            cmd_audit "$@" ;;
+    aide-report)      cmd_aide_report "$@" ;;
+    aide-accept)      cmd_aide_accept "$@" ;;
+    backup)           cmd_backup "$@" ;;
+    test-alert)       cmd_test_alert "$@" ;;
+    events)           cmd_events "$@" ;;
+    traffic)          cmd_traffic "$@" ;;
+    flowguard)        cmd_flowguard "$@" ;;
+    quarantine)       cmd_quarantine "$@" ;;
+    release)          cmd_release "$@" ;;
+    privacy)          cmd_privacy "$@" ;;
+    ips)              cmd_ips "$@" ;;
+    set)              cmd_set "$@" ;;
+    selftest|qa)      cmd_selftest "$@" ;;
+    seal)             cmd_seal "$@" ;;
+    e8|essential-eight) cmd_e8 "$@" ;;
+    e8-assess|assess) need_root e8-assess; exec /usr/local/sbin/secbox-e8 "$@" ;;
+    mfa)              cmd_mfa "$@" ;;
+    backup-test)      cmd_backup_test "$@" ;;
+    tamper-check)     cmd_seal --check ;;
+    modlock)          cmd_modlock "$@" ;;
+    update)           cmd_update "$@" ;;
+    backups)          cmd_backups "$@" ;;
+    restore)          cmd_restore "$@" ;;
+    panel)            need_root panel; exec /usr/local/sbin/secbox-panel ;;
+    notify)           need_root notify; load_env; notify "${1:-SecBox}" "${2:-default}" "${3:-bell}" "${4:-}" ;;
+    help|-h|--help)   cmd_help ;;
+    *)                die "unknown command '$cmd' (see: secbox help)" ;;
+  esac
+}
+
+main "$@"

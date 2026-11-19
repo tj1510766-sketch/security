@@ -1,0 +1,884 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  secbox-panel — terminal control panel for SecBox
+#  Open with:  sudo secbox panel
+#  Runs over your existing SSH session: no web server, no extra open ports.
+#  Every action calls the audited 'secbox' command underneath.
+# =============================================================================
+set -uo pipefail
+
+SB="${SECBOX_BIN:-/usr/local/sbin/secbox}"
+ETC_DIR="${SECBOX_ETC:-/etc/secbox}"
+CLIENT_DIR="$ETC_DIR/clients"
+STATE_DIR="${SECBOX_STATE:-/var/lib/secbox}"
+DEV_DIR="$STATE_DIR/devices"
+BACKUP_DIR="${SECBOX_BACKUPS:-/var/backups/secbox}"
+TITLE="SecBox Control Panel"
+
+export NEWT_COLORS='
+root=white,black
+window=white,black
+shadow=black,black
+border=cyan,black
+title=brightcyan,black
+textbox=white,black
+button=black,cyan
+actbutton=black,brightcyan
+compactbutton=white,black
+listbox=white,black
+actlistbox=black,cyan
+sellistbox=brightcyan,black
+actsellistbox=black,brightcyan
+checkbox=white,black
+actcheckbox=black,cyan
+entry=white,black
+label=brightcyan,black
+helpline=black,cyan
+roottext=brightcyan,black'
+
+# ----------------------------------------------------------------------------- UI helpers
+size() {
+  local l=24 c=80
+  read -r l c < <(stty size </dev/tty 2>/dev/null) || true
+  [[ $l =~ ^[0-9]+$ ]] || l=24; [[ $c =~ ^[0-9]+$ ]] || c=80
+  H=$(( l - 4 )); W=$(( c - 6 ))
+  (( H < 18 )) && H=18; (( H > 40 )) && H=40
+  (( W < 70 )) && W=70; (( W > 110 )) && W=110
+  L=$(( H - 8 ))
+}
+# The UI is always drawn on /dev/tty; a chosen value (if any) comes back on stdout.
+wt()     { whiptail --backtitle "$(backtitle)" "$@" 2>&1 >/dev/tty; }
+menu()   { size; wt --title "$TITLE" --menu "$1" "$H" "$W" "$L" "${@:2}"; }
+msg()    { size; wt --title "$TITLE" --msgbox "$1" "$H" "$W" >/dev/null; }
+ask()    { size; wt --title "$TITLE" --yesno "$1" 14 "$W" >/dev/null; }
+ask_no() { size; wt --title "$TITLE" --defaultno --yesno "$1" 14 "$W" >/dev/null; }
+input()  { size; wt --title "$TITLE" --inputbox "$1" 11 "$W" "${2:-}"; }
+
+show_text() { # title file
+  size
+  sed -i 's/\x1b\[[0-9;]*[A-Za-z]//g' "$2"
+  wt --title "$1" --scrolltext --textbox "$2" "$H" "$W" >/dev/null
+}
+show_cmd() { # title command...   (capture output into a scrollable window)
+  local t=$1; shift
+  local tmp; tmp=$(mktemp)
+  { "$@"; } >"$tmp" 2>&1
+  [[ -s $tmp ]] || echo "(no output)" >"$tmp"
+  show_text "$t" "$tmp"; rm -f "$tmp"
+}
+run_term() { # run interactively in the plain terminal (QR codes, prompts, long jobs)
+  clear
+  "$@"
+  echo
+  read -rp "Press Enter to return to the control panel... " _
+}
+
+backtitle() {
+  local health devs sshp
+  health=$(cat "$STATE_DIR/health.last" 2>/dev/null | head -1)
+  [[ -n $health ]] && health="PROBLEM: $health" || health="health OK"
+  devs=$(ls -1 "$CLIENT_DIR"/*.conf 2>/dev/null | wc -l)
+  sshp=$(grep -E '^SSH_PUBLIC=' "$ETC_DIR/secbox.env" 2>/dev/null | cut -d'"' -f2)
+  echo "SecBox on $(hostname -s)  |  $health  |  $devs VPN device(s)  |  SSH open to internet: ${sshp:-?}"
+}
+
+device_names() { local f; for f in "$CLIENT_DIR"/*.conf; do [[ -e $f ]] && basename "$f" .conf; done; }
+
+pick_device() { # prompt [allow_other]
+  local items=() n ip
+  while read -r n; do
+    [[ -n $n ]] || continue
+    ip=$(awk -F'[ =,/]+' '/^Address/{print $2; exit}' "$CLIENT_DIR/$n.conf" 2>/dev/null)
+    items+=("$n" "VPN $ip")
+  done < <(device_names)
+  [[ ${2:-} == other ]] && items+=("+other" "A device not on the VPN (e.g. smart TV, work laptop)")
+  if (( ${#items[@]} == 0 )); then msg "No VPN devices yet.\n\nAdd one first: Devices -> Add a device."; return 1; fi
+  local sel; sel=$(menu "$1" "${items[@]}") || return 1
+  if [[ $sel == "+other" ]]; then
+    sel=$(input "Name for this device (letters, numbers, - or _):") || return 1
+  fi
+  [[ $sel =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { msg "Invalid name."; return 1; }
+  echo "$sel"
+}
+
+show_lists() {
+  echo "== ALWAYS ALLOWED";  grep -v '^[[:space:]]*$' "$ETC_DIR/allowlist.txt" 2>/dev/null || echo "(none)"
+  echo; echo "== ALWAYS BLOCKED"; grep -v '^[[:space:]]*$' "$ETC_DIR/blocklist-custom.txt" 2>/dev/null || echo "(none)"
+  echo; echo "Blocklist size: $(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo '?') domains"
+}
+
+valid_domain() { [[ ${1:-} =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; }
+
+# ----------------------------------------------------------------------------- device security checklists
+# Format: id|what should be true (short)|how to fix it
+checklist() {
+  case $1 in
+  windows) cat <<'EOF'
+updates|Windows fully updated, auto-updates on|Settings > Windows Update > Check for updates. Install everything, restart, repeat until none left. Turn on "Get the latest updates as soon as they're available".
+supported|Windows 11 (Windows 10 support ended Oct 2025)|Windows 10 no longer gets free security fixes. Upgrade to Windows 11 (Settings > Windows Update) or enrol in Extended Security Updates.
+defender|Microsoft Defender real-time protection on|Windows Security > Virus & threat protection > Manage settings > Real-time protection ON, Tamper protection ON. Run a Quick scan.
+firewall|Windows Firewall on for all networks|Windows Security > Firewall & network protection > turn ON for Domain, Private and Public networks.
+bitlocker|Disk encryption (BitLocker/Device encryption) on|Settings > Privacy & security > Device encryption > ON (Pro: Control Panel > BitLocker). Save the recovery key in your password manager.
+killswitch|WireGuard: "Block untunneled traffic" ticked|WireGuard app > select tunnel > Edit > tick "Block untunneled traffic (kill-switch)" > Save.
+smartscreen|SmartScreen / reputation protection on|Windows Security > App & browser control > Reputation-based protection settings > turn all ON.
+stdaccount|Daily account is Standard, not Administrator|Settings > Accounts > Other users > add a Standard account for daily use; keep the admin account only for installs.
+browser|Browser up to date|Edge: menu > Help and feedback > About. Chrome: menu > Help > About. Remove extensions you don't use.
+lock|Screen locks automatically with PIN/password|Settings > Accounts > Sign-in options: Windows Hello PIN. Settings > System > Power: screen off after 5-10 min.
+mfa|Microsoft account protected with 2FA|account.microsoft.com > Security > Advanced security options > Two-step verification ON.
+macros|E8: Office macros from the internet blocked|Office > File > Options > Trust Center > Trust Center Settings > Macro Settings: "Disable all macros except digitally signed macros". Never click "Enable Content" on a downloaded file.
+appcontrol|E8: Smart App Control (or SmartScreen) blocks unknown apps|Windows Security > App & browser control > Smart App Control: On (needs a clean Windows 11 install; otherwise keep Reputation-based protection fully ON).
+apphard|E8: browser & Office hardened|Edge: Settings > Privacy > Enhanced security: Strict. Office: Trust Center > Protected View: tick all three. Control Panel > Programs > Turn Windows features on/off: untick "Windows PowerShell 2.0".
+patch2w|E8: patches installed within 2 weeks (48h if exploited)|Check Windows Update and app updates (Store > Library > Get updates) at least weekly; restart when asked.
+backup|E8: important files backed up and restore tested|Settings > Accounts > Windows backup (OneDrive) ON, plus a copy on an external drive you unplug afterwards. Restore one file to prove it works.
+EOF
+  ;;
+  macos) cat <<'EOF'
+updates|macOS updated, automatic updates on|System Settings > General > Software Update > Update Now; click (i) next to Automatic updates and turn everything ON.
+supported|macOS version still supported by Apple|Apple patches roughly the latest 3 macOS versions. If Software Update offers a major upgrade, install it; very old Macs that can't upgrade should be replaced.
+filevault|FileVault disk encryption on|System Settings > Privacy & Security > FileVault > Turn On. Store the recovery key safely.
+firewall|macOS firewall on|System Settings > Network > Firewall > ON. Options: enable Stealth Mode.
+gatekeeper|Apps only from App Store & identified developers|System Settings > Privacy & Security > Security > "App Store and identified developers".
+ondemand|WireGuard On-Demand on (always protected)|WireGuard app > select tunnel > Edit > tick On-Demand for Ethernet and Wi-Fi > Save.
+lock|Password required right after sleep/screensaver|System Settings > Lock Screen > "Require password after screen saver begins or display is turned off" = Immediately.
+stdaccount|Daily account is Standard, not Admin|System Settings > Users & Groups > add a Standard user for daily use.
+findmy|Find My Mac on|System Settings > [your name] > iCloud > Find My Mac ON.
+mfa|Apple Account has two-factor authentication|System Settings > [your name] > Sign-In & Security > Two-Factor Authentication ON.
+macros|E8: Office macros blocked (if Microsoft Office installed)|Word/Excel > Settings > Security: "Disable all macros without notification" (or signed only). Never enable content in downloaded files.
+patch2w|E8: patches installed within 2 weeks (48h if exploited)|System Settings > General > Software Update weekly; App Store > Updates; restart when asked.
+backup|E8: Time Machine backup on and restore tested|System Settings > General > Time Machine > Add Backup Disk (unplug it afterwards). Restore one file via Time Machine to prove it works.
+EOF
+  ;;
+  ios) cat <<'EOF'
+updates|iOS/iPadOS updated, automatic updates on|Settings > General > Software Update > install; Automatic Updates > turn all ON (including Security Responses).
+supported|Device still gets iOS updates|If Software Update says your iPhone can't get the current iOS, it will stop receiving fixes - plan to replace it.
+passcode|6+ digit passcode with Face ID / Touch ID|Settings > Face ID & Passcode > Change Passcode > Passcode Options: 6-digit or custom alphanumeric.
+ondemand|WireGuard On-Demand on (always protected)|WireGuard app > tunnel > Edit > On-Demand: Cellular ON and Wi-Fi ON > Save.
+stolen|Stolen Device Protection on|Settings > Face ID & Passcode > Stolen Device Protection > ON.
+findmy|Find My iPhone on|Settings > [your name] > Find My > Find My iPhone ON (incl. Send Last Location).
+mfa|Apple Account two-factor authentication on|Settings > [your name] > Sign-In & Security > Two-Factor Authentication.
+profiles|No unknown profiles or device management|Settings > General > VPN & Device Management: remove anything you didn't install (keep WireGuard).
+safety|App permissions reviewed (Safety Check)|Settings > Privacy & Security > Safety Check > Manage Sharing & Access: remove access you don't recognise.
+backup|E8: iCloud Backup on|Settings > [your name] > iCloud > iCloud Backup > ON, then Back Up Now.
+EOF
+  ;;
+  android) cat <<'EOF'
+updates|Android security patch less than 2 months old|Settings > System > Software update and Settings > Security > Security update / Google Play system update. Install all.
+supported|Phone still receives security updates|If the security patch date is over 6 months old and no update is offered, the maker has stopped support - plan to replace it.
+playprotect|Google Play Protect on|Play Store > profile icon > Play Protect > Settings > "Scan apps with Play Protect" ON. Tap Scan.
+alwayson|Always-on VPN + Block connections without VPN|Settings > Network & internet > VPN > gear next to WireGuard > Always-on VPN ON and Block connections without VPN ON.
+privatedns|Private DNS set to Off or Automatic|Settings > Network & internet > Private DNS > Off (or Automatic). Otherwise SecBox's filtering is bypassed.
+unknownapps|"Install unknown apps" allowed for no app|Settings > Apps > Special app access > Install unknown apps: set every app to Not allowed.
+lock|Strong screen lock (PIN 6+ / password)|Settings > Security > Screen lock. Avoid pattern or 4-digit PIN.
+findmy|Find My Device on|Settings > Google > Find My Device > ON.
+mfa|Google account 2-Step Verification on|myaccount.google.com > Security > 2-Step Verification. Add a passkey.
+backup|E8: Google One / device backup on|Settings > Google > Backup > Backup by Google One ON, then Back up now.
+EOF
+  ;;
+  linux) cat <<'EOF'
+updates|Automatic security updates on|Debian/Ubuntu: sudo apt install unattended-upgrades && sudo dpkg-reconfigure -plow unattended-upgrades. Fedora: sudo dnf install dnf-automatic.
+supported|Distribution release still supported|Check your release's end-of-life date (e.g. Ubuntu LTS = 5 years). Upgrade before it ends: sudo do-release-upgrade.
+firewall|Firewall on (deny incoming)|Ubuntu: sudo ufw default deny incoming && sudo ufw enable. Fedora: firewalld is on by default.
+disk|Full-disk encryption (LUKS)|Chosen at install time. If not encrypted, back up and reinstall with encryption, or at least encrypt home/backups.
+wgboot|WireGuard starts at boot|sudo systemctl enable --now wg-quick@secbox
+ssh|SSH server off, or keys-only|If you don't need it: sudo systemctl disable --now ssh. Otherwise set PasswordAuthentication no.
+user|Daily user is not root; sudo asks for a password|Never log in as root. Check: sudo -k; sudo true (should ask for your password).
+lock|Screen locks automatically|Settings > Privacy > Screen Lock: automatic lock on, delay 5 min or less.
+noexec|E8: programs can't run from /tmp or home downloads|Add "nosuid,nodev,noexec" to /tmp (and /var/tmp, /dev/shm) in /etc/fstab, then reboot. Keep AppArmor enabled (sudo aa-status).
+backup|E8: backups automatic, offline copy, restore tested|Ubuntu: Deja Dup (Backups app) to an external drive you unplug afterwards; restore one file to prove it works.
+EOF
+  ;;
+  privacy_windows) cat <<'EOF'
+diag|Optional diagnostic data OFF|Settings > Privacy & security > Diagnostics & feedback > "Send optional diagnostic data" OFF, Tailored experiences OFF, Feedback frequency: Never.
+adid|Advertising ID and ad tracking OFF|Settings > Privacy & security > General: turn all four options OFF.
+location|Location only for apps that truly need it|Settings > Privacy & security > Location: turn off for every app that doesn't need it (or Location services off).
+cammic|Camera & microphone limited to apps you use|Settings > Privacy & security > Camera / Microphone: switch off apps that don't need them.
+activity|Activity history OFF|Settings > Privacy & security > Activity history: "Store my activity history on this device" OFF, clear history.
+bgapps|Background activity blocked for unneeded apps|Settings > Apps > Installed apps > (app) > Advanced options > Background apps permissions: Never.
+recall|Recall / AI snapshots OFF (Copilot+ PCs)|Settings > Privacy & security > Recall & snapshots: Save snapshots OFF, delete snapshots.
+search|Cloud/Bing search in Start OFF|Settings > Privacy & security > Search permissions: Cloud content search OFF, Search history OFF.
+browser|Browser tracking prevention = Strict|Edge: Settings > Privacy, search & services > Tracking prevention: Strict. Chrome: Settings > Privacy > Third-party cookies: Block.
+startup|Unneeded startup apps disabled|Settings > Apps > Startup: switch off everything you don't need running.
+EOF
+  ;;
+  privacy_macos) cat <<'EOF'
+analytics|Share Mac Analytics & improvements OFF|System Settings > Privacy & Security > Analytics & Improvements: turn every option OFF.
+ads|Personalised Apple ads OFF|System Settings > Privacy & Security > Apple Advertising > Personalised Ads OFF.
+location|Location Services only for apps that need it|System Settings > Privacy & Security > Location Services: untick apps that don't need it; Details > System Services: turn off location-based suggestions/ads.
+sensitive|Disk/Accessibility/Screen access: trusted apps only|System Settings > Privacy & Security: review Full Disk Access, Accessibility, Screen & System Audio Recording, Input Monitoring - remove anything unknown.
+cammic|Camera & microphone limited|System Settings > Privacy & Security > Camera / Microphone: remove apps that don't need them.
+safari|Safari: cross-site tracking blocked, IP hidden|Safari > Settings > Privacy: tick Prevent cross-site tracking; Hide IP address: From Trackers.
+login|Login items & background apps reviewed|System Settings > General > Login Items & Extensions: remove unknown items and "Allow in the Background" apps you don't need.
+siri|Siri & dictation history not shared|System Settings > Privacy & Security > Analytics & Improvements > Improve Siri & Dictation OFF; Siri > Delete Siri & Dictation History.
+EOF
+  ;;
+  privacy_ios) cat <<'EOF'
+att|"Allow Apps to Request to Track" OFF|Settings > Privacy & Security > Tracking > Allow Apps to Request to Track OFF.
+location|Location "While Using" only, Precise off if unneeded|Settings > Privacy & Security > Location Services: set each app to Never / While Using; turn Precise Location off for apps like weather & shopping.
+mobiledata|Mobile data OFF for apps that don't need it|Settings > Mobile/Cellular: scroll to the app list and switch off apps that shouldn't use mobile data.
+bgrefresh|Background App Refresh only for essential apps|Settings > General > Background App Refresh: turn off for everything except messaging/maps you rely on.
+analytics|Share iPhone Analytics OFF|Settings > Privacy & Security > Analytics & Improvements: all OFF.
+ads|Personalised Ads OFF|Settings > Privacy & Security > Apple Advertising > Personalised Ads OFF.
+photos|Photos & Contacts access limited|Settings > Privacy & Security > Photos: use "Limited Access" / None; Contacts: remove apps that don't need them.
+localnet|Local Network / Bluetooth access limited|Settings > Privacy & Security > Local Network and Bluetooth: switch off apps that don't need them.
+mail|Mail Privacy Protection ON|Settings > Apps > Mail > Privacy Protection > Protect Mail Activity ON.
+safari|Safari: cross-site tracking + fingerprinting blocked|Settings > Apps > Safari: Prevent Cross-Site Tracking ON; Advanced > Advanced Tracking and Fingerprinting Protection: All Browsing.
+EOF
+  ;;
+  privacy_android) cat <<'EOF'
+adid|Advertising ID deleted|Settings > Privacy (or Security & privacy > More privacy settings) > Ads > Delete advertising ID.
+location|Location "only while using", approximate if possible|Settings > Location > App location permissions: set apps to Allow only while using / Don't allow; turn off "Use precise location" for non-navigation apps.
+permmgr|Permissions reviewed: camera, mic, contacts, files|Settings > Security & privacy > Privacy > Permission manager: remove permissions apps don't need.
+bgdata|Background data OFF for apps that don't need it|Settings > Apps > (app) > Mobile data & Wi-Fi > Background data OFF. Do this for social, shopping and game apps.
+datasaver|Data Saver ON (limits background data, optional)|Settings > Network & internet > Data Saver ON; whitelist only apps that need background data.
+unused|"Pause app activity if unused" ON|Settings > Apps > (app) > Pause app activity if unused ON (removes permissions from apps you stopped using).
+usage|Usage & diagnostics sharing OFF|Settings > Google > All services > Usage & diagnostics OFF; Settings > Privacy > Android System Intelligence: review.
+scanning|Wi-Fi & Bluetooth scanning OFF|Settings > Location > Location services > Wi-Fi scanning OFF, Bluetooth scanning OFF.
+activity|Google Web & App / Location history auto-delete|myactivity.google.com > Activity controls: Web & App Activity auto-delete 3 months; Timeline/Location history OFF.
+EOF
+  ;;
+  privacy_linux) cat <<'EOF'
+telemetry|Distro telemetry/reporting OFF|Ubuntu: sudo apt purge popularity-contest ubuntu-report apport-noui; Settings > Privacy > Diagnostics: Never.
+browser|Browser tracking protection Strict|Firefox: Settings > Privacy & Security > Enhanced Tracking Protection: Strict. Disable Firefox telemetry (Data Collection: untick all).
+sandbox|Flatpak/Snap app permissions reviewed|Install Flatseal (flatpak) to remove unneeded filesystem/network/device access; snap: snap connections <app>.
+services|No unneeded listening network services|Run: sudo ss -tulpn  - disable anything you don't need (sudo systemctl disable --now <service>).
+location|Location services OFF|Settings > Privacy > Location Services OFF (geoclue).
+recent|Recent files / file history limited|Settings > Privacy > File History & Trash: shorten or disable history.
+EOF
+  ;;
+  privacy_router) cat <<'EOF'
+tvacr|Smart TV viewing-data (ACR) OFF|Samsung: Settings > Support > Terms & Privacy > Viewing Information Services OFF. LG: Live Plus OFF. Sony/Google TV: Usage & diagnostics OFF. Also turn off "Interest-based ads".
+voice|Voice assistant recordings not kept|Alexa app > Settings > Alexa Privacy > Manage Your Alexa Data: don't save recordings. Google Home: myactivity.google.com > Voice & audio OFF.
+cameras|Cameras: local storage or end-to-end encryption ON|In each camera's app enable end-to-end encryption (if offered) or record to local SD/NVR; turn off cloud sharing you don't use.
+analytics|Usage/analytics sharing OFF in each device app|Open every smart-home app (TV, plugs, vacuum, doorbell): Settings > Privacy - turn off analytics, personalised ads, "improve product".
+accounts|Each smart-home account: unique password + 2FA|Use your password manager; enable 2FA in each vendor app.
+updates|Auto-updates ON for every smart device|Check each device app for firmware auto-update and enable it.
+unused|Unused smart devices unplugged / removed|Factory-reset and remove devices you no longer use, and delete them from vendor accounts.
+EOF
+  ;;
+  router) cat <<'EOF'
+firmware|Router firmware up to date, auto-update on|Log into the router (often 192.168.1.1 or the maker's app) > Firmware/Update. Turn on automatic updates.
+supported|Router still supported by the maker|Search "<model> end of life". Unsupported routers no longer get fixes - replace them (choose one with WireGuard support).
+adminpass|Admin password changed from the default|Router settings > Administration: set a long unique password stored in your password manager.
+wpa|Wi-Fi: WPA3 (or WPA2-AES) + strong passphrase|Wireless settings > Security: WPA3-Personal or WPA2/WPA3; passphrase 16+ characters. Never WEP/WPA/TKIP.
+wps|WPS turned off|Wireless settings > WPS > Disable (WPS PINs can be brute-forced).
+upnp|UPnP off (unless a game console needs it)|Advanced/NAT settings > UPnP > Off. Stops malware opening ports automatically.
+remote|Remote / cloud admin off|Administration > Remote management (WAN access) > Off.
+iot|Smart-home gadgets on guest/separate network|Wireless > Guest network: put cameras, plugs, TVs on it so they can't reach your computers.
+vpn|Router's WireGuard client connected to SecBox|VPN client > WireGuard > import this device's .conf (sudo secbox export <name>) > Connect.
+EOF
+  ;;
+  esac
+}
+
+os_label() {
+  case $1 in
+    windows) echo "Windows PC";; macos) echo "Mac";; ios) echo "iPhone / iPad";;
+    android) echo "Android";; linux) echo "Linux PC";; router) echo "Router / smart-home";; *) echo "?";;
+  esac
+}
+
+# Build the fix-it report for a reviewed device -> stdout
+kind_list() { [[ $1 == privacy ]] && echo "privacy_$2" || echo "$2"; }
+kind_file() { [[ $1 == privacy ]] && echo "$DEV_DIR/$2.pchecks" || echo "$DEV_DIR/$2.checks"; }
+kind_word() { [[ $1 == privacy ]] && echo "PRIVACY" || echo "SECURITY"; }
+
+device_report() { # name [security|privacy]
+  local name=$1 kind=${2:-security} os total=0 ok=0 id label fix missing=""
+  os=$(cat "$DEV_DIR/$name.os" 2>/dev/null) || { echo "Not reviewed yet."; return; }
+  [[ -f $(kind_file "$kind" "$name") ]] || { echo "No $(kind_word "$kind" | tr A-Z a-z) review done for '$name' yet."; return; }
+  local checks; checks=$(cat "$(kind_file "$kind" "$name")" 2>/dev/null || true)
+  while IFS='|' read -r id label fix; do
+    [[ -n $id ]] || continue
+    total=$((total+1))
+    if grep -qx "$id" <<<"$checks"; then ok=$((ok+1))
+    else missing+="[ ] ${label}"$'\n'"    FIX: ${fix}"$'\n\n'; fi
+  done < <(checklist "$(kind_list "$kind" "$os")")
+  local pct=0; (( total > 0 )) && pct=$(( ok * 100 / total ))
+  local grade="AT RISK"; (( pct >= 60 )) && grade="NEEDS WORK"; (( pct >= 90 )) && grade="GOOD"; (( pct == 100 )) && grade="EXCELLENT"
+  echo "DEVICE $(kind_word "$kind") REVIEW: $name ($(os_label "$os"))"
+  echo "Reviewed: $(date -r "$(kind_file "$kind" "$name")" '+%F %H:%M' 2>/dev/null || echo '?')"
+  echo "Score: $ok / $total  ($pct%)  —  $grade"
+  echo
+  if [[ -n $missing ]]; then
+    if [[ $kind == privacy ]]; then echo "DATA YOUR APPS / DEVICE CAN STILL TAKE — HOW TO STOP IT:"
+    else echo "WEAK SPOTS TO FIX (most important first):"; fi
+    echo
+    printf '%s' "$missing"
+    echo "When you've fixed them, run the review again to update the score."
+  else
+    echo "Every check passed. Re-review this device monthly, and after any major OS update."
+  fi
+}
+
+review_device() { # [security|privacy]
+  local kind=${1:-security} name os prev args=() id label fix status sel
+  name=$(pick_device "Which device are you checking?" other) || return
+  install -d -m 700 "$DEV_DIR"
+  prev=$(cat "$DEV_DIR/$name.os" 2>/dev/null || true)
+  size
+  os=$(wt --title "$TITLE" --default-item "${prev:-windows}" --menu \
+        "What kind of device is '$name'?" "$H" "$W" "$L" \
+        windows "Windows PC" macos "Mac" ios "iPhone / iPad" android "Android phone / tablet" \
+        linux "Linux PC" router "Router / smart-home device") || return
+  echo "$os" >"$DEV_DIR/$name.os"
+  local checks; checks=$(cat "$(kind_file "$kind" "$name")" 2>/dev/null || true)
+  while IFS='|' read -r id label fix; do
+    [[ -n $id ]] || continue
+    status=OFF; grep -qx "$id" <<<"$checks" && status=ON
+    args+=("$id" "$label" "$status")
+  done < <(checklist "$(kind_list "$kind" "$os")")
+  size
+  sel=$(wt --title "$(kind_word "$kind") review: $name" --separate-output --checklist \
+    "Pick up '$name' and check each item.\nTick (SPACE) everything that is TRUE right now, then press ENTER.\nUnticked items become your fix list." \
+    "$H" "$W" "$L" "${args[@]}") || return
+  echo "$sel" >"$(kind_file "$kind" "$name")"
+  date '+%F %H:%M' >"$DEV_DIR/$name.reviewed"
+  logger -t secbox "device $kind review: $name ($os) $(wc -w <<<"$sel")/$(( ${#args[@]} / 3 )) checks passed" 2>/dev/null || true
+  local tmp; tmp=$(mktemp); device_report "$name" "$kind" >"$tmp"; show_text "Results: $name" "$tmp"; rm -f "$tmp"
+}
+
+score() { # name os kind -> "ok/total" or "-"
+  local f total ok=0 id; f=$(kind_file "$3" "$1")
+  [[ -f $f ]] || { echo "-"; return; }
+  total=$(checklist "$(kind_list "$3" "$2")" | grep -c .)
+  while read -r id; do
+    [[ -n $id ]] && checklist "$(kind_list "$3" "$2")" | cut -d'|' -f1 | grep -x "$id" >/dev/null && ok=$((ok+1))
+  done <"$f"
+  echo "$ok/$total"
+}
+
+fleet_overview() {
+  local f name os total ok tmp
+  tmp=$(mktemp)
+  {
+    printf '%-18s %-20s %-9s %-9s %-18s\n' DEVICE TYPE SECURITY PRIVACY "LAST REVIEWED"
+    printf '%-18s %-20s %-9s %-9s %-18s\n' ------ ---- -------- ------- -------------
+    shopt -s nullglob
+    for f in "$DEV_DIR"/*.os; do
+      name=$(basename "$f" .os); os=$(cat "$f")
+      printf '%-18s %-20s %-9s %-9s %-18s\n' "$name" "$(os_label "$os")" "$(score "$name" "$os" security)" \
+        "$(score "$name" "$os" privacy)" "$(cat "$DEV_DIR/$name.reviewed" 2>/dev/null)"
+    done
+    echo
+    echo "Not yet reviewed:"
+    local n any=no
+    while read -r n; do [[ -n $n && ! -f $DEV_DIR/$n.os ]] && { echo "  - $n"; any=yes; }; done < <(device_names)
+    [[ $any == no ]] && echo "  (none)"
+    echo
+    echo "Tip: review every device monthly and after major updates."
+  } >"$tmp"
+  show_text "Device security overview" "$tmp"; rm -f "$tmp"
+}
+
+vuln_guide() {
+  local tmp; tmp=$(mktemp)
+  cat >"$tmp" <<'EOF'
+HOW TO CHECK A DEVICE FOR KNOWN VULNERABILITIES (manual)
+
+Most real-world break-ins use known, already-fixed flaws. A device is
+vulnerable mainly when it is (1) missing updates or (2) no longer supported.
+
+1. IS IT STILL SUPPORTED?
+   Search "<device model or OS version> end of life".
+   Unsupported = no more security fixes = replace or upgrade it.
+
+2. IS IT FULLY PATCHED?
+   Open the device's update screen and install everything, then check again.
+   Phones: compare the "security patch level" date with today's date.
+
+3. ANY URGENT KNOWN FLAWS?
+   - CISA Known Exploited Vulnerabilities catalog: cisa.gov/known-exploited-vulnerabilities-catalog
+     (flaws attackers are actively using - search your device/app name)
+   - Australian Cyber Security Centre alerts: cyber.gov.au  (free alert sign-up)
+   - Vendor security pages: Microsoft MSRC, Apple Security Releases,
+     Android Security Bulletins, your router maker's support page.
+
+4. APPS AND BROWSERS
+   Update every app and browser; uninstall apps you don't use.
+
+5. RUN THE DEVICE REVIEW IN THIS PANEL
+   It records what's done and gives fix steps for the rest.
+
+6. THE SERVER ITSELF
+   Updates, QA & backups -> "Check & install updates (with QA)"
+   Monitoring -> "Security audit (Lynis)" for the server's hardening score.
+EOF
+  show_text "Finding vulnerabilities" "$tmp"; rm -f "$tmp"
+}
+
+# ----------------------------------------------------------------------------- menus
+menu_devices() {
+  local c n
+  while true; do
+    c=$(menu "VPN devices — each phone, computer or router gets its own profile." \
+      add    "Add a device (shows QR code to scan)" \
+      list   "List devices, last seen, data used" \
+      qr     "Show a device's QR code again" \
+      show   "Show a device's config text (computers / routers)" \
+      export "Copy a device's .conf to your home folder for download" \
+      forget "Wipe a device's private key from the server (after import)" \
+      remove "Revoke a device (lost / stolen / replaced)" \
+      back   "<- Back") || return
+    case $c in
+      add)
+        n=$(input "Name for the new device (e.g. phone, laptop, router):") || continue
+        [[ $n =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { msg "Use 1-32 letters, numbers, - or _."; continue; }
+        run_term "$SB" add "$n" ;;
+      list)   show_cmd "VPN devices" "$SB" list ;;
+      qr)     n=$(pick_device "Show QR code for:") && run_term "$SB" qr "$n" ;;
+      show)   n=$(pick_device "Show config for:") && run_term "$SB" show "$n" ;;
+      export) n=$(pick_device "Export config for:") && show_cmd "Export" "$SB" export "$n" ;;
+      forget) n=$(pick_device "Wipe stored key for:") && \
+                ask_no "Only do this AFTER '$n' is imported and working.\nYou won't be able to show its QR code again.\n\nContinue?" && \
+                show_cmd "Key removed" "$SB" forget-key "$n" ;;
+      remove) n=$(pick_device "Revoke which device?") && \
+                ask_no "Revoke '$n'? It will lose VPN access immediately.\nThis cannot be undone (you'd add it again as new)." && \
+                { show_cmd "Device revoked" "$SB" remove "$n"; rm -f "$DEV_DIR/$n".{os,checks,pchecks,reviewed}; } ;;
+      back) return ;;
+    esac
+  done
+}
+
+menu_review() {
+  local c
+  while true; do
+    c=$(menu "Find and fix weak spots on your devices (manual check with step-by-step fixes)." \
+      review   "Security review of a device (checklist + fix list)" \
+      privacy  "Privacy review: stop apps taking more data than they need" \
+      overview "Overview: scores for all devices" \
+      report   "Show a device's last fix list" \
+      guide    "How to check a device for known vulnerabilities" \
+      back     "<- Back") || return
+    case $c in
+      review)   review_device security ;;
+      privacy)  review_device privacy ;;
+      overview) fleet_overview ;;
+      report)   local n; n=$(pick_device "Fix list for:" other) || continue
+                local tmp; tmp=$(mktemp); { device_report "$n" security; echo; echo "--------------------------------------------"; echo; device_report "$n" privacy; } >"$tmp"
+                show_text "Fix list: $n" "$tmp"; rm -f "$tmp" ;;
+      guide)    vuln_guide ;;
+      back)     return ;;
+    esac
+  done
+}
+
+env_get() { grep -E "^$1=" "$ETC_DIR/secbox.env" 2>/dev/null | tail -1 | cut -d'"' -f2; }
+
+data_explainer() {
+  local tmp; tmp=$(mktemp)
+  cat >"$tmp" <<'EOF'
+HOW SECBOX WATCHES AND CONTROLS YOUR DATA
+
+Every byte a connected device sends to the internet passes through SecBox.
+
+WHAT IT SEES (for every device)
+ - How much data it sends out and receives, hour by hour
+ - Which services it contacts (every DNS lookup) and which it was blocked from
+ - The server name of every encrypted connection (TLS SNI), when intrusion
+   prevention is on
+ - Destinations the device has never contacted before (common sign of a leak)
+
+WHAT IT DOES ABOUT IT
+ - Blocks trackers, analytics and operating-system telemetry for all apps
+   (privacy level strict/max), so apps can't send that data at all
+ - Blocks malware, phishing and command-and-control servers (DNS + IPS)
+ - Stops apps hiding their traffic with their own encrypted DNS (DoH/DoT)
+ - Alerts you when a device uploads far more than usual, and can quarantine
+   it automatically
+ - Quarantine cuts a device off instantly while you investigate
+
+WHAT NO NETWORK GATEWAY CAN DO (honest limits)
+ - Read the CONTENT of encrypted (HTTPS) traffic. That would require a fake
+   root certificate on every device: phones ignore it for apps, banking apps
+   refuse to work, and it creates a serious new weak point. SecBox
+   deliberately does not do this.
+ - Control what an app reads ON the device (photos, contacts, location).
+   That is set in the device's own permission settings - use
+   "Privacy review" in this menu to lock those down, device by device.
+ - Protect data that leaves a device while it is NOT connected to SecBox -
+   keep Always-on VPN / On-Demand / kill-switch enabled (Security review).
+EOF
+  show_text "How SecBox handles your data" "$tmp"; rm -f "$tmp"
+}
+
+menu_data() {
+  local c n h v lvl ips doh aq thr
+  while true; do
+    lvl=$(env_get PRIVACY_LEVEL); ips=$(env_get IPS_MODE); doh=$(env_get DOH_BLOCK)
+    aq=$(env_get AUTO_QUARANTINE); thr=$(env_get UPLOAD_ALERT_MB)
+    c=$(menu "Data & leak protection — what leaves your devices, and stopping what shouldn't." \
+      flows    "Data leaving each device (summary, last 24h)" \
+      device   "Detailed data-flow report for one device" \
+      quar     "Quarantine a device (cut its internet now)" \
+      release  "Release a quarantined device" \
+      privacy  "Privacy review: stop apps taking more data than needed" \
+      level    "Tracker & telemetry blocking level      [now: ${lvl:-?}]" \
+      ipsmode  "Intrusion prevention (Suricata)         [now: ${ips:-off}]" \
+      ipsalert "Intrusion-prevention events" \
+      thresh   "Upload alert threshold                  [now: ${thr:-500} MB/hour]" \
+      autoq    "Auto-quarantine on suspicious upload    [now: ${aq:-no}]" \
+      doh      "Block encrypted-DNS bypass (DoH/DoT)    [now: ${doh:-yes}]" \
+      explain  "How SecBox sees your data (and its limits)" \
+      back     "<- Back") || return
+    case $c in
+      flows)   show_cmd "Data leaving your devices" "$SB" traffic ;;
+      device)  n=$(pick_device "Report for which device?") || continue
+               h=$(menu "Time window" 24 "Last 24 hours" 72 "Last 3 days" 168 "Last 7 days") || continue
+               show_cmd "Data flow: $n" "$SB" traffic "$n" "$h" ;;
+      quar)    n=$(pick_device "Quarantine which device?") || continue
+               ask "Cut ALL internet traffic for '$n' now?\n\nIt stays connected to SecBox so you can investigate. Release it from this menu." \
+                 && show_cmd "Quarantine" "$SB" quarantine "$n" ;;
+      release) v=$(env_get QUARANTINE)
+               [[ -n $v ]] || { msg "No devices are quarantined."; continue; }
+               local items=(); for n in ${v//,/ }; do items+=("$n" "quarantined"); done
+               n=$(menu "Release which device?" "${items[@]}") || continue
+               ask_no "Release '$n'? Only do this once you're sure it's clean (malware scan, updates, unknown apps removed)." \
+                 && show_cmd "Release" "$SB" release "$n" ;;
+      privacy) review_device privacy ;;
+      level)   v=$(menu "How much tracking & telemetry to block (all devices)" \
+                  standard "Ads, malware, phishing — least likely to break anything" \
+                  strict   "RECOMMENDED: + trackers, analytics, Windows/Apple/Samsung/TV telemetry" \
+                  max      "Aggressive: + more trackers, VPN/proxy bypass (may break some apps)") || continue
+               run_term "$SB" privacy "$v" ;;
+      ipsmode) v=$(menu "Intrusion prevention inspects all device traffic for malware, command-and-control and exfiltration patterns." \
+                  ips "Block threats (recommended, needs 2 GB+ RAM)" \
+                  ids "Detect & alert only" \
+                  off "Off") || continue
+               run_term "$SB" ips "$v" ;;
+      ipsalert) show_cmd "Intrusion-prevention events (24h)" "$SB" ips alerts 24 ;;
+      thresh)  v=$(input "Alert when a device uploads more than this many MB in one hour:" "${thr:-500}") || continue
+               show_cmd "Setting" "$SB" set UPLOAD_ALERT_MB "$v" ;;
+      autoq)   if [[ $aq == yes ]]; then ask "Turn OFF automatic quarantine? (you'll still get alerts)" && show_cmd "Setting" "$SB" set AUTO_QUARANTINE no
+               else ask "Automatically cut a device's internet when it uploads suspiciously?\n\nSafer against leaks; may occasionally interrupt a big legitimate upload (e.g. photo backup) until you release it." && show_cmd "Setting" "$SB" set AUTO_QUARANTINE yes; fi ;;
+      doh)     if [[ $doh == yes ]]; then ask_no "Allow apps to use their own encrypted DNS? Their lookups would bypass SecBox's filtering and monitoring." && show_cmd "Setting" "$SB" set DOH_BLOCK no
+               else show_cmd "Setting" "$SB" set DOH_BLOCK yes; fi ;;
+      explain) data_explainer ;;
+      back)    return ;;
+    esac
+  done
+}
+
+menu_protection() {
+  local c d sshp iso
+  while true; do
+    sshp=$(grep -E '^SSH_PUBLIC=' "$ETC_DIR/secbox.env" | cut -d'"' -f2)
+    iso=$(grep -E '^CLIENT_ISOLATION=' "$ETC_DIR/secbox.env" | cut -d'"' -f2)
+    c=$(menu "Protection settings" \
+      sshoff   "Close SSH to the internet (VPN-only)      [now open: $sshp]" \
+      sshok    "Confirm VPN-only SSH (cancel auto-undo)" \
+      sshon    "Re-open SSH to the internet" \
+      iso      "Device isolation on/off                  [now: $iso]" \
+      blupd    "Update malware/ad/tracker blocklists now" \
+      allow    "Unblock a website (allowlist)" \
+      block    "Block a website on all devices" \
+      lists    "View my allow / block lists" \
+      fw       "Re-apply firewall" \
+      back     "<- Back") || return
+    case $c in
+      sshoff) ask "Close SSH to the internet?\n\nYou'll then connect with: ssh <user>@10.66.66.1 (VPN on).\nSafety net: it re-opens by itself in 10 minutes unless you choose 'Confirm'." \
+                && run_term "$SB" ssh-vpn-only on ;;
+      sshok)  show_cmd "SSH" "$SB" ssh-vpn-only confirm ;;
+      sshon)  ask_no "Re-open SSH to the internet? (still key-only + fail2ban)" && show_cmd "SSH" "$SB" ssh-vpn-only off ;;
+      iso)    if [[ $iso == yes ]]; then
+                ask_no "Allow VPN devices to reach each other? (needed for casting/file sharing between them)" && show_cmd "Isolation" "$SB" isolation off
+              else
+                ask "Block VPN devices from reaching each other? (recommended)" && show_cmd "Isolation" "$SB" isolation on
+              fi ;;
+      blupd)  run_term "$SB" blocklist-update ;;
+      allow)  d=$(input "Website to always allow (e.g. example.com):") || continue
+              valid_domain "$d" || { msg "That doesn't look like a domain."; continue; }
+              run_term "$SB" allow "$d" ;;
+      block)  d=$(input "Website to block on all devices (e.g. example.com):") || continue
+              valid_domain "$d" || { msg "That doesn't look like a domain."; continue; }
+              run_term "$SB" block "$d" ;;
+      lists)  show_cmd "Allow / block lists" show_lists ;;
+      fw)     show_cmd "Firewall" "$SB" firewall ;;
+      back)   return ;;
+    esac
+  done
+}
+
+menu_monitor() {
+  local c
+  while true; do
+    c=$(menu "Monitoring, alerts & logs" \
+      health  "Run health check now" \
+      e8      "Essential Eight (ACSC) compliance report" \
+      tamper  "Tamper check (keys, cron, startup, SUID, VPN peers)" \
+      mfa     "SSH multi-factor authentication status" \
+      restore "Test that the newest backup restores" \
+      events  "Security events (logins, bans, admin use, file changes)" \
+      report  "Last daily security report" \
+      audit   "Security audit of this server (Lynis score, 1-3 min)" \
+      aide    "File-integrity report (last check)" \
+      aidenow "Run file-integrity check now" \
+      accept  "Accept current files as trusted baseline" \
+      alert   "Send a test alert to my phone" \
+      ntfy    "How to receive alerts on my phone" \
+      back    "<- Back") || return
+    case $c in
+      health)  show_cmd "Health check" "$SB" health ;;
+      e8)      show_cmd "Essential Eight" "$SB" e8 ;;
+      tamper)  show_cmd "Tamper check" "$SB" tamper-check ;;
+      mfa)     show_cmd "SSH MFA" "$SB" mfa status ;;
+      restore) show_cmd "Backup restore test" "$SB" backup-test ;;
+      events)  show_cmd "Security events" "$SB" events ;;
+      report)  if [[ -f $STATE_DIR/daily-last.txt ]]; then local t; t=$(mktemp); cp "$STATE_DIR/daily-last.txt" "$t"; show_text "Daily report" "$t"; rm -f "$t"
+               else msg "No daily report yet (it runs about 5 am Brisbane time)."; fi ;;
+      audit)   run_term "$SB" audit ;;
+      aide)    if [[ -f $STATE_DIR/aide-last.txt ]]; then local t; t=$(mktemp); cp "$STATE_DIR/aide-last.txt" "$t"; show_text "File integrity" "$t"; rm -f "$t"
+               else msg "No integrity check has run yet."; fi ;;
+      aidenow) run_term "$SB" daily ;;
+      accept)  ask_no "Accept ALL current files as trusted?\n\nOnly do this after you've reviewed the integrity report and every change is explained (e.g. by updates or your own changes)." \
+                 && run_term "$SB" aide-accept ;;
+      alert)   show_cmd "Test alert" "$SB" test-alert ;;
+      ntfy)    local topic; topic=$(grep -E '^NTFY_TOPIC=' "$ETC_DIR/secbox.env" | cut -d'"' -f2)
+               msg "1. Install the free 'ntfy' app (App Store / Google Play).\n2. Tap + and subscribe to this topic:\n\n      $topic\n\n3. Back here: 'Send a test alert to my phone'.\n\nKeep the topic name secret - anyone who knows it can read your alerts." ;;
+      back)    return ;;
+    esac
+  done
+}
+
+menu_qa() {
+  local c f items=()
+  while true; do
+    c=$(menu "Updates, QA & backups — every change is tested before and after." \
+      selftest "Run QA self-test (PASS/FAIL for every protection)" \
+      update   "Check & install updates (with QA + safety backup)" \
+      backup   "Make an encrypted backup now" \
+      backups  "List backups" \
+      export   "Copy latest backup to my home folder (for download)" \
+      restore  "Restore settings from a backup" \
+      back     "<- Back") || return
+    case $c in
+      selftest) show_cmd "QA self-test" "$SB" selftest ;;
+      update)   run_term "$SB" update ;;
+      backup)   show_cmd "Backup" "$SB" backup ;;
+      backups)  show_cmd "Backups" "$SB" backups ;;
+      export)   show_cmd "Export backup" "$SB" backup --export ;;
+      restore)
+        items=()
+        while read -r f; do [[ -n $f ]] && items+=("$(basename "$f")" "$(date -r "$f" '+%F %H:%M')"); done \
+          < <(ls -1t "$BACKUP_DIR"/*.gpg 2>/dev/null)
+        (( ${#items[@]} )) || { msg "No backups yet."; continue; }
+        f=$(menu "Restore which backup? (newest first)" "${items[@]}") || continue
+        ask_no "Restore settings from\n  $f ?\n\nCurrent settings are backed up first, then a QA self-test runs." \
+          && run_term "$SB" restore "$f" --yes ;;
+      back) return ;;
+    esac
+  done
+}
+
+help_screen() {
+  local tmp; tmp=$(mktemp)
+  cat >"$tmp" <<'EOF'
+SECBOX CONTROL PANEL — QUICK GUIDE
+
+Keys: arrows to move, ENTER to select, SPACE to tick, TAB to reach buttons,
+ESC to go back.
+
+FIRST-TIME CHECKLIST
+ 1. Monitoring -> "How to receive alerts" and send a test alert.
+ 2. Devices -> add every phone, computer and your router.
+ 3. Device review -> security AND privacy review for each device.
+ 4. Data & leak protection -> privacy level "strict", check the summary.
+ 5. Updates, QA & backups -> run the QA self-test (all PASS).
+ 6. Protection -> close SSH to the internet (VPN-only).
+
+ROUTINE (about 10 minutes a month)
+ - Read the daily report notifications on your phone.
+ - Updates, QA & backups -> check & install updates.
+ - Device security review -> re-review each device.
+ - Monitoring -> Security events: any login you don't recognise?
+ - Data & leak protection -> summary: any device sending unusually much,
+   or new destinations you don't recognise?
+ - Copy a backup to your computer.
+
+IF SOMETHING LOOKS WRONG
+ - Unknown login alert: Protection -> close SSH, then check Security events.
+ - Device lost/stolen: Devices -> Revoke.
+ - Upload alert / suspected leak: Data & leak protection -> Quarantine.
+ - Update broke something: Updates, QA & backups -> Restore.
+ - Locked out of SSH: use the Vultr web console.
+
+Everything here can also be done on the command line: secbox help
+EOF
+  show_text "Help" "$tmp"; rm -f "$tmp"
+}
+
+# ----------------------------------------------------------------------------- Essential Eight assessment
+E8A() { "$SB" e8-assess "$@"; }
+e8_about() {
+  local t; t=$(mktemp)
+  { echo "THE ESSENTIAL EIGHT"
+    echo
+    echo "The Australian Cyber Security Centre's eight most effective ways to stop cyber attacks."
+    echo "Each is scored 'Not yet' or 'Maturity Level One'. Level One is the realistic target for"
+    echo "most small businesses: it blocks the common, opportunistic attacks that hit them most."
+    echo
+    E8A strategies | while IFS='|' read -r k imp name what; do echo "$imp. $name"; echo "   $what"; echo; done
+    echo "HOW THIS ASSESSMENT WORKS"
+    echo "  1. Business-wide questions: MFA, backups, admin rights, policies (answer once)."
+    echo "  2. Device questions: patching, macros, app control - one round per computer/phone."
+    echo "  3. SecBox checks its own gateway automatically (it is an internet-facing server)."
+    echo "  4. You get a score per strategy and a fix list ordered by importance."
+    echo "  5. Save the result each month with a note, to show improvement over time."
+    echo "  6. Print the report for your insurer, adviser or clients."
+    echo
+    echo "Answer honestly: 'Not sure' counts as not met until you check. 'N/A' is only for"
+    echo "things that genuinely don't exist (e.g. no Microsoft Office on that device)."
+  } >"$t"; show_text "About the Essential Eight" "$t"; rm -f "$t"
+}
+e8_profile() {
+  local v
+  v=$(input "Business name (shown on the report):" "$(E8A profile | sed -n 's/^name=//p')") || return; E8A profile name "$v"
+  v=$(input "Prepared by (your name and role):" "$(E8A profile | sed -n 's/^preparer=//p')") || return; E8A profile preparer "$v"
+  v=$(input "Contact (email or phone, optional):" "$(E8A profile | sed -n 's/^contact=//p')") || return; E8A profile contact "$v"
+  msg "Saved. These details appear at the top of the printable report."
+}
+e8_walk() { # target scope [os] [only_open]   -> asks each question; Cancel stops (answers so far are kept)
+  local target=$1 scope=$2 os=${3:-} only=${4:-all} qs n=0 i=0 cur sel sname lbl answers
+  qs=$(E8A questions "$scope" "$os")
+  n=$(grep -c . <<<"$qs" || true)
+  while IFS='|' read -r _ strat w _ id title q fix; do
+    i=$((i+1))
+    answers=$(E8A answers "$target")
+    cur=$(awk -F= -v k="$id" '$1==k{print $2}' <<<"$answers")
+    [[ $only == open && $cur =~ ^(yes|na|no)$ ]] && continue
+    sname=$(E8A strategies | awk -F'|' -v k="$strat" '$1==k{print $3}')
+    lbl="(not answered yet)"; [[ -n $cur ]] && lbl="(current answer: $cur)"
+    local args=(yes "Yes - this is true now" OFF no "No" OFF unsure "Not sure" OFF na "Not applicable" OFF)
+    local j; for j in 0 3 6 9; do [[ ${args[$j]} == "$cur" ]] && args[$((j+2))]=ON; done
+    [[ -z $cur ]] && args[2]=ON
+    size
+    sel=$(wt --title "Essential Eight - $sname  ($i of $n)" --radiolist \
+      "$q\n\n$lbl\n\nSPACE selects, ENTER saves and moves on, ESC/Cancel stops (answers so far are kept)." \
+      "$H" "$W" 4 "${args[@]}" <"${SECBOX_TTY:-/dev/tty}") || return 0
+    [[ -n $sel ]] && E8A answer "$target" "$id" "$sel" >/dev/null
+  done <<<"$qs"
+  return 0
+}
+e8_business() {
+  local only; only=$(menu "Business-wide questions (MFA, backups, admin rights, policies)" \
+    all  "Go through every business question" \
+    open "Only questions not yet answered or answered 'Not sure'") || return
+  e8_walk business business "" "$only"
+  show_cmd "Maturity scores" "$SB" e8-assess score
+}
+e8_pick_device() { # -> name
+  local items=() n os known=" "
+  while read -r n os; do [[ -n $n ]] && { items+=("$n" "assessed: $(os_label "$os")"); known+="$n "; }; done < <(E8A device list)
+  while read -r n; do
+    [[ -n $n && $known != *" $n "* ]] && items+=("$n" "SecBox VPN device - not assessed yet")
+  done < <(device_names)
+  items+=("+new" "A device not on the VPN (office PC, work laptop, staff phone...)")
+  local sel; sel=$(menu "Which device are you assessing?" "${items[@]}") || return 1
+  if [[ $sel == +new ]]; then
+    sel=$(input "Short name for this device (letters, numbers, - or _), e.g. reception-pc:") || return 1
+    [[ $sel =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { msg "Use 1-32 letters, numbers, - or _"; return 1; }
+  fi
+  echo "$sel"
+}
+e8_device() {
+  local name os prev only
+  name=$(e8_pick_device) || return
+  prev=$(E8A device list | awk -v n="$name" '$1==n{print $2}')
+  [[ -z $prev ]] && prev=$(cat "$DEV_DIR/$name.os" 2>/dev/null || true)
+  [[ $prev == router ]] && prev=""
+  size
+  os=$(wt --title "$TITLE" --default-item "${prev:-windows}" --menu "What kind of device is '$name'?" "$H" "$W" "$L" \
+        windows "Windows PC / laptop" macos "Mac" linux "Linux PC" ios "iPhone / iPad" android "Android phone / tablet") || return
+  E8A device add "$name" "$os" >/dev/null
+  only=$(menu "Device questions for '$name' (patching, macros, app control, admin, backups)" \
+    all  "Go through every question for this device" \
+    open "Only questions not yet answered or answered 'Not sure'") || return
+  e8_walk "device:$name" device "$os" "$only"
+  show_cmd "Maturity scores" "$SB" e8-assess score
+}
+e8_device_remove() {
+  local items=() n os
+  while read -r n os; do [[ -n $n ]] && items+=("$n" "$(os_label "$os")"); done < <(E8A device list)
+  (( ${#items[@]} )) || { msg "No devices in the assessment yet."; return; }
+  n=$(menu "Remove which device from the assessment? (e.g. sold or retired)" "${items[@]}") || return
+  ask_no "Remove '$n' and its answers from the Essential Eight assessment?" || return
+  E8A device remove "$n" >/dev/null; msg "'$n' removed from the assessment."
+}
+e8_save() {
+  local note
+  note=$(input "Save today's result to the progress history.\n\nNote (what changed since last time? e.g. 'MFA on for all email; Windows 11 upgrade done'):") || return
+  local t; t=$(mktemp); { E8A save "$note"; echo; E8A history; } >"$t" 2>&1; show_text "Progress saved" "$t"; rm -f "$t"
+}
+e8_report() {
+  local t; t=$(mktemp)
+  { E8A report --export; echo; echo "--------------------------------------------------------------------"; echo; E8A report --text; } >"$t" 2>&1
+  show_text "Printable Essential Eight report" "$t"; rm -f "$t"
+}
+menu_e8() {
+  local c
+  while true; do
+    c=$(menu "Essential Eight assessment (ACSC) - is the business at Maturity Level One?" \
+      about    "What is the Essential Eight? (read this first)" \
+      profile  "Business details for the report" \
+      business "1. Business-wide questions (MFA, backups, admin rights)" \
+      device   "2. Device questions (patching, macros, app control) - one per device" \
+      scores   "3. Maturity score per strategy (Not yet / Level One)" \
+      fixes    "4. Fix list - plain-English steps, most important first" \
+      save     "5. Save this month's result with a note (progress tracking)" \
+      history  "   Progress history - improvement month to month" \
+      report   "6. Printable report (insurer, adviser, clients)" \
+      gateway  "   Technical check of this SecBox gateway" \
+      remove   "   Remove a device from the assessment" \
+      back     "<- Back") || return
+    case $c in
+      about)    e8_about ;;
+      profile)  e8_profile ;;
+      business) e8_business ;;
+      device)   e8_device ;;
+      scores)   show_cmd "Maturity scores" "$SB" e8-assess score ;;
+      fixes)    show_cmd "Fix list" "$SB" e8-assess fixes ;;
+      save)     e8_save ;;
+      history)  show_cmd "Progress history" "$SB" e8-assess history ;;
+      report)   e8_report ;;
+      gateway)  show_cmd "Essential Eight - gateway check" "$SB" e8 ;;
+      remove)   e8_device_remove ;;
+      back)     return ;;
+    esac
+  done
+}
+
+main() {
+  [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+  command -v whiptail >/dev/null || { echo "whiptail is missing: sudo apt install whiptail"; exit 1; }
+  [[ -x $SB ]] || { echo "secbox is not installed"; exit 1; }
+  install -d -m 700 "$DEV_DIR"
+  local c
+  while true; do
+    c=$(menu "Choose an area. Everything is logged; risky actions ask before running." \
+      status  "Status dashboard" \
+      devices "VPN devices — add, QR code, revoke" \
+      review  "Device security & privacy review — find & fix weak spots" \
+      e8      "Essential Eight assessment — maturity score, fix list, printable report" \
+      data    "Data & leak protection — monitor & stop data leaving devices" \
+      protect "Protection settings — SSH, isolation, website blocking" \
+      monitor "Monitoring, alerts & logs" \
+      qa      "Updates, QA & backups" \
+      help    "Help & routine checklist" \
+      quit    "Exit") || break
+    case $c in
+      status)  show_cmd "Status dashboard" "$SB" status ;;
+      devices) menu_devices ;;
+      review)  menu_review ;;
+      e8)      menu_e8 ;;
+      data)    menu_data ;;
+      protect) menu_protection ;;
+      monitor) menu_monitor ;;
+      qa)      menu_qa ;;
+      help)    help_screen ;;
+      quit)    break ;;
+    esac
+  done
+  clear
+  echo "SecBox control panel closed. Reopen with: sudo secbox panel"
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] && main "$@"

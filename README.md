@@ -1,292 +1,815 @@
-# SecBox: a hardened VPN security gateway on Vultr
+# SecBox
 
-SecBox turns one Vultr server into a private security gateway for all your devices. It monitors and controls the data leaving them. Each device runs the free official **WireGuard** app. All its traffic is encrypted ("scrambled") and sent to your server, where it is filtered and then released to the internet.
+**A hardened VPN security gateway for your phones, computers and home or office network, on one Vultr server. It includes a built-in ACSC Essential Eight assessment for small businesses.**
+
+Every device runs the free, official **WireGuard** app. All of its traffic is encrypted and sent to your SecBox server. There, SecBox filters it (malware, phishing, ads, trackers and telemetry), inspects it for attacks, watches for data leaks, and only then releases it to the internet. The server protects itself too: it detects intruders, repairs tampering, and tells your phone about anything that matters.
 
 ```
- Phone / Laptop / Tablet / Router ──[ encrypted WireGuard tunnel, UDP 443 ]──► Your Vultr SecBox ──► Internet
+ Phone / Laptop / Tablet / Router ──[ encrypted WireGuard tunnel, UDP 443 ]──► Your SecBox ──► Internet
                                                                           │
-                                               firewall · malware DNS blocking · intrusion detection
-                                               integrity monitoring · audit logs · alerts · backups
+              firewall · malware/ad/tracker DNS blocking · intrusion prevention (Suricata) · leak monitoring
+              self-protection (tamper detection & repair) · audit logs · alerts · encrypted backups
+              Essential Eight check of the gateway + Essential Eight assessment for the whole business
 ```
-
-**Files**
-
-| File | What it is |
-|---|---|
-| `secbox-install.sh` | The installer. This is the only file you need. |
-| `src/secbox` | Source of the `secbox` management command (already embedded in the installer) |
-| `src/secbox-panel` | Source of the terminal control panel (already embedded in the installer) |
-| `src/install-template.sh`, `src/build.sh` | Installer source. Run `build.sh` after editing to regenerate the installer |
 
 ---
 
-## 1. How it covers the CIA triad
+## Contents
+
+1. [What SecBox does](#1-what-secbox-does)
+2. [What you need](#2-what-you-need)
+3. [Install](#3-install)
+4. [Connect your devices](#4-connect-your-devices)
+5. [Turn on phone alerts](#5-turn-on-phone-alerts)
+6. [Lock down admin access (VPN-only SSH, MFA)](#6-lock-down-admin-access)
+7. [The control panel](#7-the-control-panel)
+8. [Data & leak protection](#8-data--leak-protection)
+9. [Self-protection](#9-self-protection)
+10. [Essential Eight (ACSC)](#10-essential-eight-acsc)
+11. [Alerts: what they mean and what to do](#11-alerts-what-they-mean-and-what-to-do)
+12. [Updates and the QA process](#12-updates-and-the-qa-process)
+13. [Backup and recovery](#13-backup-and-recovery)
+14. [Routine checklists](#14-routine-checklists)
+15. [Troubleshooting & getting back in](#15-troubleshooting--getting-back-in)
+16. [Changing or undoing hardening](#16-changing-or-undoing-hardening)
+17. [Command reference](#17-command-reference)
+18. [Settings reference](#18-settings-reference)
+19. [Files and locations](#19-files-and-locations)
+20. [Testing](#20-testing)
+21. [Development](#21-development)
+22. [Security model and honest limits](#22-security-model-and-honest-limits)
+
+---
+
+## 1. What SecBox does
+
+### Confidentiality, integrity, availability
 
 | | Threat | What SecBox does |
 |---|---|---|
-| **Confidentiality** | Snooping on public Wi-Fi, ISP tracking, stolen credentials | WireGuard (ChaCha20-Poly1305, Curve25519). Each device also gets a **pre-shared key**, a second symmetric layer that protects against "record now, decrypt later" attacks by future quantum computers. DNS lookups are encrypted end to end (DNS-over-TLS to Quad9 and Cloudflare). SSH is key-only with post-quantum key exchange. Backups are AES-256 encrypted. Devices can't see each other. |
-| **Integrity** | Tampering, spoofed DNS, a silent intruder | DNSSEC validation, plus DNS-rebinding protection. **AIDE** file-integrity monitoring compares every system file against a trusted baseline daily. **auditd** records who changed what, and its rules are locked until reboot so an intruder can't switch auditing off. You get a phone alert on every SSH login. Lynis scores the system's hardening weekly. |
-| **Availability** | Outages, brute force, DDoS, lost server | A health check runs every 15 minutes and auto-restarts failed services. fail2ban, with escalating bans and a repeat-offender jail, plus per-IP SSH rate limits. Automatic security patching, with a reboot at 3:30 am Brisbane time. The DNS cache keeps working during upstream outages. Encrypted backups are kept for 14 days. BBR congestion control keeps connections fast. |
+| **Confidentiality** | Snooping on public Wi-Fi, ISP tracking, stolen credentials | WireGuard (ChaCha20-Poly1305, Curve25519). Each device also gets a **pre-shared key**, a second layer against future "record now, decrypt later" quantum attacks. DNS is encrypted end to end (DNS-over-TLS to Quad9 and Cloudflare). SSH is key-only with post-quantum key exchange, and optional MFA. Backups are AES-256 encrypted. Devices can't see each other. |
+| **Integrity** | Tampering, spoofed DNS, a silent intruder | DNSSEC validation and DNS-rebinding protection. **Self-protection** detects planted SSH keys, cron jobs, startup services, SUID shells, rootkit hooks and rogue VPN peers, and repairs firewall or monitoring tampering. **AIDE** checks files daily, and **debsums** checks programs weekly. **auditd** rules are locked until reboot, and the system journal is **sealed** against editing. You get a phone alert on every login. |
+| **Availability** | Outages, brute force, DDoS, lost server | A health check runs every 15 minutes and repairs what it can. fail2ban uses escalating bans plus a repeat-offender jail. SSH is rate-limited for every address (VPN devices included), and each VPN device is capped at 4096 open connections, so one hacked device can't knock the others offline. Security patches install automatically. The DNS cache keeps working through upstream outages. Encrypted backups are kept for 14 days, with a weekly **restore test**. |
 
-**Hardening applied:** a default-deny firewall where the only public port is the VPN. SSH is key-only, with no root login and modern ciphers only, and can be closed to the internet completely. The kernel and network stack are hardened via sysctl. AppArmor is enforced, core dumps are disabled, sudo is logged, and VPN devices are blocked from reaching cloud-internal networks such as the Vultr metadata service.
+### Hardening applied
+- **Network:** a default-deny firewall where the only public port is the VPN. SSH is key-only, with no root login and modern ciphers only, and can be closed to the internet completely. Each address may open at most 6 SSH connections a minute and hold at most 3 unfinished logins.
+- **System:** the kernel and network stack are hardened, AppArmor is enforced, core dumps are off (including SUID core dumps; Ubuntu's crash reporter, apport, is disabled because it turns them back on) and sudo is logged.
+- **Execution:** nothing can run from `/tmp`, `/var/tmp`, `/dev/shm` or `/home`. Risky kernel modules are blocked, and module loading is locked after boot.
+- **Access:** `su` is limited to admins. Cron, `at` and the compilers are root-only. Unused default cloud logins are disabled.
+- **Devices:** VPN devices can't reach cloud-internal networks (such as the Vultr metadata service), multicast or reserved address ranges, and can't send spam on port 25.
 
 ### About the "scrambler"
-A VPN *is* the scrambler. Every packet leaving your device is encrypted before it touches the Wi-Fi or mobile network. Anyone in between sees only random-looking data going to your server. SecBox runs the tunnel on **UDP port 443**, the same port modern web traffic (HTTP/3) uses, so it gets through most hotel, airport, school and work networks. If you later need to beat aggressive VPN blocking (some countries do this), an obfuscation layer such as AmneziaWG can be added on top. That's a possible next step.
+A VPN *is* the scrambler. Every packet is encrypted before it leaves the device, so the Wi-Fi or mobile network sees only random-looking data going to your server. SecBox uses **UDP port 443**, the port modern web traffic (HTTP/3) uses, so it gets through most hotel, airport, school and work networks.
 
 ---
 
-## 2. Deploy on Vultr (about 10 minutes)
+## 2. What you need
 
-### 2.1 Secure your Vultr account first
-Whoever controls your Vultr account controls your server, so do this before anything else:
+| | |
+|---|---|
+| **Server** | A Vultr Cloud Compute instance. **Recommended: 2 vCPU / 4 GB RAM.** At least 2 GB is needed for full protection: intrusion prevention and strict blocking. 1 GB runs in *light mode* (VPN, firewall and standard blocking). |
+| **Operating system** | **Ubuntu 24.04 LTS** (recommended: 5 years of security fixes). **Ubuntu 26.10** is also tested and fully supported, but interim releases only get 9 months of fixes, and the Essential Eight report flags that. |
+| **An SSH key** | Needed to log in. The installer refuses to run without one, so you can't be locked out. |
+| **A phone** | For the free **ntfy** alert app, and optionally an authenticator app for MFA. |
+| **Devices** | Anything that runs WireGuard: Windows, macOS, Linux, iPhone/iPad, Android, and many routers. |
+
+---
+
+## 3. Install
+
+### 3.1 Secure your Vultr account first
+Whoever controls your Vultr account controls your server:
 - Turn on **two-factor authentication** (Account → Authentication).
-- Use a unique, strong password.
+- Use a unique, strong password stored in a password manager.
 
-### 2.2 Create an SSH key (if you don't have one)
-On your computer (Windows PowerShell, macOS or Linux terminal):
+### 3.2 Create an SSH key (if you don't have one)
+On your computer (Windows PowerShell, or a macOS/Linux terminal):
 ```bash
 ssh-keygen -t ed25519
 ```
-Add the **public** key (`~/.ssh/id_ed25519.pub`) in Vultr under **Account → SSH Keys**.
+Press Enter to accept the location and choose a passphrase. Your **public** key is `~/.ssh/id_ed25519.pub`. Add it in Vultr under **Account → SSH Keys**. Never share the private key (`id_ed25519`, without `.pub`).
 
-### 2.3 Deploy the server
-Vultr → **Deploy** → choose:
-- **Type:** Cloud Compute.
-  - **Recommended:** 2 vCPU / 4 GB RAM. This gets you everything, including intrusion prevention and strict tracker blocking, with headroom.
-  - **Minimum for full protection:** 1 vCPU / 2 GB RAM.
-  - **1 GB** works in *light mode* only: VPN, firewall and standard blocking, with no intrusion prevention. The installer detects RAM and picks the mode automatically. Upgrade the plan and re-run the installer to unlock everything.
-- **Location:** Sydney or Melbourne, closest to you for speed.
-- **OS:** **Ubuntu 24.04 LTS x64**.
-- **SSH Key:** select your key. *(Required. The installer refuses to continue without one, so you can't be locked out.)*
-- **Additional features:** enable **Auto Backups** (snapshots the whole server) and **DDoS Protection** if offered in your region.
+> **Phishing-resistant option:** if you have a FIDO2 security key (YubiKey etc.), use `ssh-keygen -t ed25519-sk -O verify-required` instead. Every login then needs the physical key *and* its PIN.
 
-### 2.4 Run the installer
+### 3.3 Deploy the server
+Vultr → **Deploy**:
+- **Type:** Cloud Compute, 2 vCPU / 4 GB recommended.
+- **Location:** the one closest to you (e.g. Sydney or Melbourne).
+- **OS:** Ubuntu 24.04 LTS x64 (or 26.10).
+- **SSH Keys:** select your key. **This is required.**
+- **Additional features:** turn on **Auto Backups** (whole-server snapshots, your offsite copy for the Essential Eight) and **DDoS Protection** if offered.
+
+### 3.4 Run the installer
 From the folder on your computer that holds `secbox-install.sh`:
 ```bash
 scp secbox-install.sh root@YOUR_SERVER_IP:
 ssh root@YOUR_SERVER_IP
 bash secbox-install.sh
 ```
-*(Optional)* Before uploading, edit the SETTINGS block at the top of the file. For example, set `FIRST_DEVICES="phone laptop tablet"` or change the admin username.
+- It takes 3–6 minutes, and the log is at `/var/log/secbox-install.log`.
+- Optionally, edit the **SETTINGS** block at the top of the file first, or pass settings as environment variables. For example: `FIRST_DEVICES="phone laptop" bash secbox-install.sh`. See [Settings reference](#18-settings-reference).
+- **Re-running is safe.** Keys, devices, settings and your sudo password are kept, so re-run after editing settings or after upgrading the server plan.
+- **Keep this terminal open** until you've confirmed the new login works (step 3.6).
 
-It takes 3–6 minutes. **Keep that terminal open** until you've confirmed the new login works (step 2.6). Re-running the installer is safe.
+If your key is not in root's `authorized_keys` (for example, you didn't select one at deploy), pass it directly:
+```bash
+SSH_PUBKEY="ssh-ed25519 AAAA... you@laptop" bash secbox-install.sh
+```
 
-### 2.5 Add a Vultr Firewall Group (defense in depth)
+### 3.5 Add a Vultr Firewall Group (defense in depth)
 Vultr → **Network → Firewall** → create a group:
-- Accept **UDP 443** (VPN) from anywhere (IPv4 and IPv6).
-- Accept **TCP 22** (SSH) from anywhere for now. Remove this rule after step 5.
+- Accept **UDP 443** (VPN) from anywhere, IPv4 and IPv6.
+- Accept **TCP 22** (SSH) from anywhere for now. Remove this rule after [step 6](#6-lock-down-admin-access).
 
-Link the group to your instance. Traffic is now filtered by Vultr *before* it reaches the server.
+Link the group to your instance.
 
-### 2.6 First login
+### 3.6 First login
+Open a **new** terminal:
 ```bash
 ssh secadmin@YOUR_SERVER_IP
-cat ~/SECBOX-FIRST-LOGIN.txt      # sudo password, backup passphrase, alert topic
+cat ~/SECBOX-FIRST-LOGIN.txt
 ```
-Save the secrets in a password manager, then run `shred -u ~/SECBOX-FIRST-LOGIN.txt`.
-If something went wrong, the log is at `/var/log/secbox-install.log`.
+The file contains:
+
+| Secret | Used for |
+|---|---|
+| **sudo password** | Admin commands (`sudo …`). Change it with `passwd`. |
+| **backup passphrase** | Decrypting backups if the server is ever lost |
+| **log-seal verification key** | Proving the logs weren't edited (`journalctl --verify --verify-key=…`) |
+| **phone-alert topic** | Subscribing in the ntfy app |
+
+Save all of them in your password manager, then delete the file:
+```bash
+shred -u ~/SECBOX-FIRST-LOGIN.txt
+```
+Root login over SSH is now disabled. You can always get emergency access through the **Vultr web console**.
+
+### 3.7 Check everything works
+```bash
+sudo secbox selftest      # about 45 PASS/FAIL checks, all should PASS
+sudo secbox status        # overview of every protection layer
+sudo reboot               # recommended once: loads the new kernel, locks audit rules, engages the module lock
+```
+After the reboot, run `sudo secbox selftest` again.
 
 ---
 
-## 3. Connect every device
+## 4. Connect your devices
 
-Add one profile per device. Never share a profile between devices, so you can revoke one without affecting the others.
+Add **one profile per device**. Never share a profile between devices, so you can revoke one without affecting the others.
 ```bash
 sudo secbox add phone
 ```
 
 | Device | Steps |
 |---|---|
-| **iPhone / iPad** | Install **WireGuard** from the App Store → **+** → **Create from QR code** → scan. Then edit the tunnel → turn on **On-Demand** for Wi-Fi and Cellular so it is always on. |
+| **iPhone / iPad** | Install **WireGuard** from the App Store → **+** → **Create from QR code** → scan. Edit the tunnel → turn on **On-Demand** for Wi-Fi and Cellular, so it is always on. |
 | **Android** | Install **WireGuard** from Google Play → **+** → **Scan from QR code**. Then **Settings → Network → VPN → ⚙ WireGuard → Always-on VPN** *and* **Block connections without VPN** (kill switch). Set **Private DNS** to *Off* or *Automatic*, or DNS filtering is bypassed. |
 | **Windows** | Install from wireguard.com/install. On the server: `sudo secbox export laptop`. On your PC: `scp secadmin@IP:laptop.conf .` → WireGuard → **Import tunnel(s) from file** → **Activate**. The kill switch ("Block untunneled traffic") turns on automatically. |
-| **macOS** | Install **WireGuard** from the Mac App Store → import the `.conf` as with Windows → **Edit** → tick **On-Demand**. |
-| **Linux** | `sudo apt install wireguard` → copy the conf to `/etc/wireguard/secbox.conf` → `sudo systemctl enable --now wg-quick@secbox`. |
-| **Home router** (protects smart TVs, consoles, IoT) | Routers with a WireGuard client (GL.iNet, ASUS on newer firmware, OpenWrt, pfSense/OPNsense, UniFi): **VPN client → WireGuard → upload the `.conf`**. Every device on your home network is then protected without installing anything. |
+| **macOS** | Install **WireGuard** from the Mac App Store → import the `.conf` as for Windows → **Edit** → tick **On-Demand**. |
+| **Linux** | `sudo apt install wireguard` → copy the `.conf` to `/etc/wireguard/secbox.conf` → `sudo systemctl enable --now wg-quick@secbox` |
+| **Home/office router** (protects smart TVs, consoles, IoT, printers) | Routers with a WireGuard client (GL.iNet, newer ASUS firmware, OpenWrt, pfSense/OPNsense, UniFi): **VPN client → WireGuard → upload the `.conf`**. Every device behind the router is then protected without installing anything. |
 
-After importing on a computer, delete the server's copy of the device's private key:
+After importing on a computer, delete the server's copy of that device's private key:
 ```bash
 sudo secbox forget-key laptop
 ```
 
-**Check it works:** with the VPN on, visit any "what is my IP" site. It should show your Vultr server's IP. A DNS-leak test should show only Quad9 or Cloudflare.
+**Check it works:** with the VPN on, visit any "what is my IP" site. It should show your server's IP. A DNS-leak test should show only Quad9 or Cloudflare.
 
-**Can't reach your printer, TV or NAS at home while the VPN is on?** By design, all traffic goes through the tunnel. In the Windows or Android WireGuard app, edit the tunnel and tick **Exclude private IPs**.
+**Can't reach a home printer, TV or NAS while the VPN is on?** By design, all traffic goes through the tunnel. In the Windows or Android WireGuard app, edit the tunnel and tick **Exclude private IPs**.
 
 **Lost or stolen device?** `sudo secbox remove phone` cuts it off instantly.
 
 ---
 
-## 4. Turn on phone alerts
+## 5. Turn on phone alerts
 1. Install the free **ntfy** app (iOS or Android).
-2. Tap **+** and subscribe to the topic from `SECBOX-FIRST-LOGIN.txt`.
-3. `sudo secbox test-alert`
+2. Tap **+** and subscribe to the topic from `SECBOX-FIRST-LOGIN.txt` (server: `ntfy.sh`).
+3. Run `sudo secbox test-alert`.
 
-You'll get alerts for: every SSH login, any service going down (and recovering), the firewall going missing, unexpected file changes, a failed backup, a daily security report and a weekly hardening score.
+You'll be alerted about:
+- every SSH **and** console login
+- tampering, and every automatic repair
+- services going down and recovering
+- unexpected file changes
+- intrusion-prevention events
+- suspicious uploads
+- security updates waiting too long
+- OS end of life approaching
+- failed backups or restore tests
+- a **daily security report**, a weekly hardening score and a weekly Essential Eight result
 
-> Alerts pass through the public ntfy.sh service using a long random topic name. They contain the server name and login IPs, but no passwords or keys. For full privacy you can self-host ntfy and change `NTFY_SERVER` in `/etc/secbox/secbox.env`.
+> Alerts pass through the public ntfy.sh service under a long, random topic name. They contain the server name and login IPs, but no passwords or keys. For full privacy, self-host ntfy and change `NTFY_SERVER` in `/etc/secbox/secbox.env`.
+
+> **The daily report is also a heartbeat.** If it stops arriving, the server is down, or someone has cut its alerts. Check the server.
 
 ---
 
-## 5. Lock it down completely (recommended)
-Once a device is connected through the VPN, close SSH to the internet so the **only** public port is the encrypted tunnel:
+## 6. Lock down admin access
+
+### 6.1 Make SSH reachable only through the VPN (recommended)
+Once a device is connected, close SSH to the internet, so the **only** public port is the encrypted tunnel:
 ```bash
 sudo secbox ssh-vpn-only on
 # with the VPN connected, open a NEW terminal:
 ssh secadmin@10.66.66.1
 sudo secbox ssh-vpn-only confirm
 ```
-If you don't confirm within 10 minutes, SSH reopens automatically, so a mistake can't lock you out. You can always get in through the **Vultr web console**. After this, also remove the TCP 22 rule from the Vultr Firewall Group.
+If you don't confirm within 10 minutes, SSH reopens automatically, so a mistake can't lock you out. Afterwards, remove the TCP 22 rule from the Vultr Firewall Group.
+
+### 6.2 Multi-factor authentication for SSH (Essential Eight)
+Require your key **and** a 6-digit code from an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden…):
+```bash
+sudo secbox mfa enable       # shows a QR code + secret + emergency scratch codes
+# scan the QR code, and SAVE the scratch codes in your password manager
+# open a NEW terminal and log in - you'll be asked for "Verification code"
+sudo secbox mfa confirm      # only after the new login worked
+```
+- **Safety net:** MFA switches itself off after 10 minutes unless you confirm.
+- **Lost phone?** Use one of the emergency scratch codes, or log in through the Vultr web console and run `sudo secbox mfa disable`.
+- **New phone?** Run `sudo secbox mfa enable --new` to issue a new secret.
+- `sudo secbox mfa status` shows whether MFA is on.
 
 ---
 
-## 6. Data & leak protection
+## 7. The control panel
 
-SecBox sits in front of every connected device. Every byte a device sends to the internet passes through it.
+Everything is available from a menu in your SSH session. There is no web page and no extra open port.
+```bash
+sudo secbox panel
+```
+
+| Menu | What you can do |
+|---|---|
+| **Status dashboard** | Every protection layer at a glance, plus devices and last-seen times |
+| **VPN devices** | Add a device (QR code), show or export its config, wipe stored keys, revoke a lost device |
+| **Device security & privacy review** | Pick a device and its type, tick a checklist (updates, support, encryption, firewall, kill switch, screen lock, 2FA, plus Essential Eight items: macros, app control, backups, two-week patching), and get a **score** and a **fix list** with exact steps |
+| **Essential Eight assessment** | Business-wide and per-device questions, a **maturity score** for each strategy, an **ordered fix list**, **monthly progress** with notes, and a **printable report**. See [section 10](#10-essential-eight-acsc). |
+| **Data & leak protection** | Per-device data reports, quarantine and release, privacy level, intrusion-prevention mode and events, upload alert threshold, auto-quarantine, DoH blocking |
+| **Protection settings** | Close or reopen SSH to the internet, device isolation, refresh blocklists, allow or block a website |
+| **Monitoring, alerts & logs** | Health check, Essential Eight gateway check, **tamper check**, MFA status, **backup restore test**, security events, daily report, Lynis audit, file integrity, test alert |
+| **Updates, QA & backups** | QA self-test, updates with QA, backup, list, export, restore |
+
+Risky actions ask before they run (revoke, restore and accepting file changes default to **No**), and everything is logged.
+
+---
+
+## 8. Data & leak protection
+
+SecBox sits in front of every connected device, so every byte a device sends to the internet passes through it.
 
 ### What it monitors, per device
-- **How much data goes out and comes in**, sampled hourly from the encrypted tunnel's counters.
-- **Every service contacted.** Each DNS lookup is recorded against the device, along with what was blocked.
-- **Encrypted connections by server name** (TLS SNI), via Suricata.
-- **New destinations** the device has never contacted before. A new destination is a common early sign of malware or a leak.
+- **How much data goes out and comes in**, sampled hourly from the tunnel's counters
+- **Every service contacted:** each DNS lookup is recorded against the device, along with what was blocked
+- **Encrypted connections by server name** (TLS SNI), via Suricata
+- **New destinations** the device has never contacted before (an early sign of malware or a leak)
+- **DNS tunnelling:** 100+ random-looking look-ups under one domain in an hour (malware hiding stolen data or commands inside DNS) raises an alert
 
 ```bash
 sudo secbox traffic             # all devices: upload, download, peak hour, lookups, blocks, IPS events
-sudo secbox traffic laptop 168  # one device, last 7 days: top services, new destinations, blocks, hourly uploads
+sudo secbox traffic laptop 168  # one device, last 7 days
 ```
 
 ### What it stops
 | Layer | What it does |
 |---|---|
-| **Tracker & telemetry blocking** (`secbox privacy strict`) | Apps and operating systems can't send tracking, analytics or telemetry data, because those servers simply don't resolve. Covers ads, trackers and the built-in telemetry of Windows, Apple, Samsung, Xiaomi, Amazon, TikTok, LG/Roku TVs and more. `max` is more aggressive. |
-| **Intrusion prevention** (Suricata, inline) | Inspects every packet to and from your devices against tens of thousands of Emerging Threats signatures. It **blocks** malware command-and-control, botnets, known-compromised hosts, phishing, crypto-miners and exploit kits, and alerts on the rest. It's fail-open, so if the engine restarts your internet keeps working. |
-| **Upload anomaly guard** | Every hour, each device's upload is compared with your limit (default 500 MB/hour) and with its own normal pattern (8× its 7-day average). You get a phone alert. With `AUTO_QUARANTINE yes`, the device is also cut off automatically. |
-| **Quarantine** | `sudo secbox quarantine <device>` cuts all its internet traffic instantly, including open connections. The device stays connected to SecBox so you can investigate. Release it with `secbox release <device>`. |
-| **No hidden lookups** | Apps can't bypass SecBox with their own DNS: plain DNS, DNS-over-TLS, and DNS-over-HTTPS to the major public resolvers are all blocked. Firefox's automatic DoH and iCloud Private Relay are told to stand down. |
-| **Malware & phishing domains** | Blocked at DNS by several threat feeds, plus Quad9's and Cloudflare's malware filtering upstream. |
+| **Malware, phishing, ads, trackers, telemetry** | Blocked at DNS by StevenBlack, hagezi Pro and hagezi Threat-Intelligence feeds, plus the built-in telemetry lists of Windows, Apple, Samsung, Xiaomi, Amazon, TikTok, LG/Roku TVs and more. Strict mode blocks about 425,000 domains. `secbox privacy max` is more aggressive. |
+| **Intrusion prevention** (Suricata, inline) | Every packet to and from your devices is checked against tens of thousands of Emerging Threats signatures. Malware command-and-control, botnets, compromised hosts, phishing, crypto-miners and exploit kits are **blocked**; everything else raises an alert. It's fail-open, so if the engine restarts your internet keeps working. |
+| **Upload anomaly guard** | Each device's hourly upload is compared with your limit (default 500 MB/hour) and with 8× its own 7-day average, and you get a phone alert. With `AUTO_QUARANTINE yes` the device is also cut off. |
+| **Quarantine** | `sudo secbox quarantine <device>` cuts all its internet traffic instantly, including open connections. Release it with `secbox release <device>`. |
+| **No hidden lookups** | Plain DNS, DNS-over-TLS and DNS-over-HTTPS to public resolvers are all blocked (devices can't talk to known public resolvers on any port, which also stops DNS on alternate ports such as 5353), and Firefox's automatic DoH and iCloud Private Relay are told to stand down. |
+| **DNS-rebinding protection** | Answers that point at private, loopback or `0.0.0.0` addresses are stripped, so a malicious website can't use DNS to reach services on your devices or the gateway. |
+| **DNS-tunnelling alerts** | The hourly guard flags a device that makes many random-looking look-ups under one domain (a common way for malware to smuggle data out). With `AUTO_QUARANTINE yes` the device is cut off. |
+| **Connection cap per device** | One device can hold at most `CT_LIMIT_PER_DEVICE` (default 4096) open connections, so a hacked device can't fill the connection table and knock everyone else offline. |
+| **No spam from your IP** | VPN devices cannot send mail directly on port 25. Normal mail apps use ports 465/587, which still work. |
+| **Cloud-internal networks** | Devices can't reach the Vultr metadata service or other private networks. |
 
-Settings (also in the panel under **Data & leak protection**):
+Settings (also in the panel):
 ```bash
 sudo secbox set UPLOAD_ALERT_MB 300     # tighter upload alert
 sudo secbox set AUTO_QUARANTINE yes     # cut off a device automatically on suspicious upload
 sudo secbox ips ids                     # alert-only instead of blocking
 sudo secbox privacy max                 # most aggressive tracker blocking
+sudo secbox allow example.com           # unblock a site wrongly blocked
+sudo secbox block example.com           # block a site on all devices
 ```
 
-### Stopping apps taking more data than they need
-This needs two halves working together:
-1. **On the network (automatic):** tracker, analytics and telemetry destinations are blocked for every app on every device.
-2. **On each device (manual, guided):** what an app can *read* on the device (location, contacts, photos, microphone, background and mobile data) is controlled by the device's own permission settings. The panel's **Privacy review** walks you through it for Windows, Mac, iPhone/iPad, Android, Linux and smart TVs/smart-home devices. For example: Advertising ID off, "Ask App Not to Track", location set to "while using", background and mobile data off for apps that don't need it, smart-TV viewing-data (ACR) off, and voice-recording retention off. You get a score and exact steps for everything left.
+### Honest limits of leak protection
+- **SecBox does not read the content of HTTPS traffic.** Doing so would need a fake root certificate on every device: apps ignore it, banking apps refuse to run, and the certificate becomes a weak point of its own. SecBox monitors volumes, destinations, server names and threat signatures instead.
+- It protects a device only while that device is connected, so keep always-on modes enabled.
+- Some streaming services and banks block data-centre IPs. Use the WireGuard app's **Excluded applications** (Android), or pause the VPN briefly.
+- Per-device DNS activity is stored on *your* server for about 2–4 weeks. Turn it off with `sudo secbox set DNS_LOGGING no`.
 
-### How it works with every system
-SecBox needs nothing unusual installed, so every operating system accepts it as a normal VPN:
-- Devices use the **official WireGuard app** from the App Store, Google Play, the Microsoft Store/wireguard.com or Linux repositories. Routers use their built-in WireGuard client, which covers smart TVs, consoles and IoT devices that can't run apps.
-- **No root certificate, no device-management profile, no kernel driver.** Nothing that antivirus, app stores or banking apps flag.
-- Always-on modes are built into each OS (Android Always-on VPN with "Block connections without VPN", iOS/macOS On-Demand, Windows kill switch), so traffic can't slip out unprotected.
+---
 
-### Honest limits
-- **SecBox does not read the content of encrypted (HTTPS) traffic.** Doing so would mean installing a fake root certificate on every device. Phones ignore those for apps, banking and many other apps refuse to run, and the certificate itself becomes a major weak point. SecBox instead monitors volumes, destinations, server names and threat signatures. Professional networks do the same for devices they don't manage.
-- It protects data only while the device is connected through SecBox, so keep the always-on settings enabled (they're in the Security review).
-- Some streaming services and banks block data-centre IP addresses. On Android, the WireGuard app's **Excluded applications** setting can send just that app outside the tunnel. On other systems, pause the VPN briefly.
-- Per-device DNS activity is stored on *your* server for about 2–4 weeks, then rotated away. Turn it off with `sudo secbox set DNS_LOGGING no`.
+## 9. Self-protection
 
-## 7. The control panel
+An intruder who gets onto a server usually tries to *stay in* and *stay hidden*. SecBox watches for exactly that, every 15 minutes, and sends a phone alert for each finding.
 
-Everything SecBox does is available from a menu-driven panel in your SSH terminal:
-```bash
-sudo secbox panel
-```
-It runs inside your SSH session. There is no web page and no extra open port, so it adds nothing for attackers to target. Risky actions ask before they run (revoke, restore and accepting file changes default to **No**), and everything is logged.
-
-| Menu | What you can do |
+| An intruder tries to… | SecBox |
 |---|---|
-| **Status dashboard** | Every protection layer at a glance, plus devices and last-seen times |
-| **VPN devices** | Add a device (QR code), show or export configs, wipe stored keys, revoke lost devices |
-| **Data & leak protection** | Per-device data leaving summary and detailed reports, quarantine and release, privacy level, intrusion-prevention mode and events, upload alert threshold, auto-quarantine, DoH blocking, plus an explainer of what SecBox can and can't see |
-| **Device security & privacy review** | Pick a device and its type (Windows, Mac, iPhone/iPad, Android, Linux, router/smart-home). Tick what's true on a checklist of 8–11 items, such as updates, support status, disk encryption, firewall, kill switch, screen lock and 2FA. You get a **score** and a **fix list** with exact steps for every unticked item. Scores are saved, so you can track all devices in the overview. A separate **Privacy review** covers what apps can take: permissions, tracking, background and mobile data, telemetry, smart-TV ACR. It also includes a guide to checking for known vulnerabilities (support status, patch level, CISA's actively-exploited list, ACSC alerts). |
-| **Protection settings** | Close or reopen SSH to the internet, device isolation, refresh blocklists, allow or block a website |
-| **Monitoring, alerts & logs** | Health check, **security events** (logins, failed attempts, bans, sudo use, protected-file changes, device changes, alerts), daily report, Lynis audit, file-integrity report and accept, test alert |
-| **Updates, QA & backups** | **QA self-test**, **updates with QA**, backup, list, export, **restore** |
+| Plant an SSH key, cron job, startup service or login script | **Detects** it. More than 50 security files, every startup entry and every SUID program are compared with a sealed baseline. |
+| Plant a SUID root shell, an extra UID-0 account, or an `/etc/ld.so.preload` rootkit hook | **Detects** it and flags it CRITICAL |
+| Add a hidden VPN peer (a backdoor into your network) | **Removes** it from the running tunnel and alerts |
+| Open a hole in the firewall | **Restores** the firewall and alerts |
+| Switch off SecBox's monitoring | **Re-enables** it. The health check and the daily report each check the other. |
+| Edit the logs to cover their tracks | The system journal is **sealed** (Forward Secure Sealing), and the daily report verifies the seal. Audit rules are immutable until reboot. |
+| Load a kernel rootkit module | Module loading is **locked** once boot completes (`MODULE_LOCK=yes`) |
+| Run a dropped program from `/tmp`, `/var/tmp`, `/dev/shm` or `/home` | **Blocked** (`noexec`). Blocked attempts are logged by auditd. |
+| Re-enable SSH root or password login, or weaken ASLR | **Detected** |
+| Replace system programs | The weekly **debsums** check compares every program with Ubuntu's checksums. AIDE also checks files daily. |
+| Wear down SSH with password guessing | **fail2ban** bans with escalating ban times, and a repeat-offender jail bans for up to 4 weeks |
 
-### The QA process
-Every change to the server goes through the same checks:
+**Normal updates don't cause alerts.** If a protected file changes but exactly matches what its Ubuntu package ships, SecBox accepts it automatically.
 
-1. **Self-test before.** About 30 PASS/FAIL checks. They cover:
-   - all services running, the VPN listening, firewall in default-deny and matching your SSH setting, NAT routing
-   - DNS answering, the blocklist really blocking at the size its level should have, DNSSEC rejecting forged answers, DNS bypass blocked
-   - quarantine ready, the upload monitor scheduled, per-device activity being recorded, intrusion prevention actually inspecting traffic
-   - SSH key-only with no root, fail2ban, audit rules, AppArmor, file permissions
-   - auto-updates, clock sync, disk space and a recent backup
+**Your own changes:** after deliberately changing something (for example adding a cron job or a user), accept the new state:
+```bash
+sudo secbox tamper-check   # see what changed
+sudo secbox seal           # accept the current state as trusted
+```
+
+**Extra hardening:**
+- The server's own DNS uses SecBox's encrypted, filtering resolver.
+- Unused risky kernel modules are blocked (rare network protocols, USB storage, FireWire, Thunderbolt, uncommon filesystems).
+- `/dev/shm` is mounted noexec.
+- Cron and `at` are root-only, and so are the compilers.
+- `su` is limited to admins.
+- New users' files default to `umask 027`.
+- Unused default cloud logins (`linuxuser`, `ubuntu`) are disabled.
+- SSH forwarding is disabled entirely, and RSA keys must be at least 3072 bits.
+
+---
+
+## 10. Essential Eight (ACSC)
+
+The Australian Cyber Security Centre's **Essential Eight** are the eight strategies that stop most cyber attacks on Australian businesses. Each is measured in maturity levels. **Maturity Level One is the realistic target for most small businesses**: it stops the common, opportunistic attacks that hit them most.
+
+| # (by importance) | Strategy | In plain English |
+|---|---|---|
+| 1 | Multi-factor authentication | Logins need a second proof (an app code, passkey or key) as well as a password |
+| 2 | Regular backups | Important data can be restored, from a copy attackers can't delete, and restores are tested |
+| 3 | Patch operating systems | Windows, macOS, phones, routers and servers get fixes quickly and are still supported |
+| 4 | Patch applications | Browsers, Office, PDF readers, email apps and websites get fixes quickly; unsupported software is removed |
+| 5 | Restrict administrative privileges | Few admins, each using a separate admin-only account |
+| 6 | User application hardening | Browsers block ads and Java; users can't weaken security settings |
+| 7 | Restrict Microsoft Office macros | Macros off unless needed, and always blocked in files from the internet |
+| 8 | Application control | Only approved programs run; nothing runs from downloads or temp folders |
+
+SecBox covers the Essential Eight at two levels.
+
+### 10.1 The gateway itself: `sudo secbox e8`
+A live technical check of the SecBox server, which is an internet-facing server the business runs, against Maturity Level One. It covers:
+- app control (noexec mounts, AppArmor, logging of blocked executions)
+- security updates waiting no more than 48 hours, and how long the OS release has left
+- admin restrictions (no root SSH, `su` limited, inactive admin accounts after 45 days)
+- tamper-proof privileged-action logging
+- SSH MFA
+- daily backups and a restore test this week
+
+It also runs weekly and sends you the result.
+
+### 10.2 The whole business: the Essential Eight assessment
+
+`sudo secbox panel` → **Essential Eight assessment**. It's built for business owners, not IT specialists.
+
+#### Your first assessment (about 30 minutes)
+1. **What is the Essential Eight?** Read this screen first.
+2. **Business details for the report:** business name, who prepared it, and a contact.
+3. **1. Business-wide questions** (20 questions):
+   - MFA on email, banking/accounting, cloud services and remote access
+   - backups: automatic, offline/immutable copy, a restore in the last 6 months, protected from staff accounts, 30+ days retention, same point in time
+   - admin rights: separate admin accounts, approved admin list, yearly review
+   - patching of the router/Wi-Fi, website and online systems, plus a device inventory and weekly checks
+   - macro and software policy
+
+   For each question, choose **Yes**, **No**, **Not sure** or **Not applicable**.
+4. **2. Device questions:** repeat for **each** computer and phone, whether it's on the VPN or not (choose "A device not on the VPN" for office PCs and staff phones). The questions adapt to the device type (Windows, Mac, Linux, iPhone/iPad, Android):
+   - OS updates within a month, and a supported OS version
+   - app updates within 2 weeks, and unsupported software removed
+   - a standard (non-admin) daily account
+   - application control (Smart App Control/WDAC/AppLocker, Gatekeeper, official store only)
+   - Office macros (blocked from the internet, off when not needed, scanned, locked)
+   - ads blocked, Java removed from browsers, browser settings locked
+   - device backups
+5. **3. Maturity score:** each strategy shows **Not yet** or **Maturity Level One**. A strategy is Level One only when **every** applicable requirement is met, across the business, every device assessed, and the SecBox gateway's own live checks. "Not sure" counts as not met until you check. Strategies need at least one device assessed.
+6. **4. Fix list:** every gap, in plain English, ordered by importance: **Critical** first, then **Important**, then **Needed**, with MFA and backups ahead of the rest at each level. Each fix says **where** it applies ("Business", "office-pc (Windows PC)", "SecBox gateway") and **how** to fix it, step by step. If the same problem is on several devices, it's listed once with all the devices.
+7. **5. Save this month's result** with a note (e.g. *"Baseline"*, *"MFA on for Xero and bank; office PC upgraded to Windows 11"*).
+8. **6. Printable report:** see below.
+
+Tip: the walk-through can be stopped at any time with **Cancel**; answers so far are kept. Next time, choose **"Only questions not yet answered or answered 'Not sure'"**.
+
+#### Every month (10 minutes)
+1. Work through the top of the **fix list**.
+2. Re-answer what changed (use **only open questions**, or re-run a device).
+3. **Save this month's result** with a note about what you fixed.
+4. **Progress history** shows each saved result with its date, the number of strategies at Level One, the **change** since last time (e.g. `+2`), open fixes, devices assessed and your note.
+
+#### Giving the report to an insurer, adviser or client
+Panel → **6. Printable report**, or `sudo secbox e8-assess report --export`. This writes two files to the admin's home folder:
+- `essential-eight-report-YYYY-MM-DD.html`: a print-ready A4 report
+- `essential-eight-report-YYYY-MM-DD.txt`: plain text
+
+Download it and turn it into a PDF:
+```bash
+scp secadmin@YOUR_SERVER_IP:essential-eight-report-*.html .
+# open it in Chrome, Edge, Safari or Firefox -> Print -> Save as PDF
+```
+The report contains:
+- business details, date, preparer and scope
+- a headline score (*n of 8 strategies at Maturity Level One*)
+- a maturity table with requirements met for each strategy
+- the full fix list in order of importance
+- the devices assessed
+- the progress history
+- a statement of method: a self-assessment against the ACSC Essential Eight Maturity Model (November 2023) at Maturity Level One, not an audit or certification
+
+#### Command line
+Everything in the panel is also scriptable:
+```bash
+sudo secbox e8-assess profile name "Acme Pty Ltd"
+sudo secbox e8-assess questions business                   # id|strategy|weight|...|question|fix
+sudo secbox e8-assess answer business b_mfa_email yes
+sudo secbox e8-assess device add reception-pc windows
+sudo secbox e8-assess answer device:reception-pc d_os_sup no
+sudo secbox e8-assess score
+sudo secbox e8-assess fixes
+sudo secbox e8-assess save "Monthly review"
+sudo secbox e8-assess history
+sudo secbox e8-assess report --export
+```
+Assessment data is kept in `/var/lib/secbox/e8/` (root-only) and included in nothing sent off the server.
+
+---
+
+## 11. Alerts: what they mean and what to do
+
+| Alert | Meaning | What to do |
+|---|---|---|
+| **SSH login on …** / console login | Someone logged in | If it wasn't you: `sudo secbox ssh-vpn-only on`, check `sudo secbox events`, and check the Vultr account |
+| **TAMPER ALERT – modified/new …** | A protected file, startup entry, SUID program or account changed unexpectedly | If you made the change: `sudo secbox seal`. If not, treat it as an intrusion: see below. |
+| **CRITICAL: /etc/ld.so.preload** or **extra root (UID 0) account** | Classic rootkit or backdoor techniques | Treat as compromised: see below |
+| **possible DNS tunnelling from …** | A device made many random-looking look-ups under one domain, a common way for malware to sneak data out | Check the device for malware. Block the domain with `sudo secbox block <domain>`, or cut the device off with `sudo secbox quarantine <device>` |
+| **unknown VPN peer(s) … removed** | Someone injected a backdoor peer into the tunnel; it was removed | Investigate: `sudo secbox events`, `sudo secbox tamper-check` |
+| **firewall rules were changed outside SecBox – restored** | The firewall was modified and has been restored | Investigate the cause, as above |
+| **monitoring timer … re-enabled** | Someone switched off SecBox monitoring | Investigate |
+| **SEALED JOURNAL VERIFICATION FAILED** | Log files were edited | Treat as compromised |
+| **… was down – auto-restarted** / **DOWN (restart failed)** | A service failed | `sudo secbox selftest`, then `journalctl -u <service>` |
+| **security updates pending Nh** | Updates are waiting longer than the Essential Eight 48-hour window | `sudo secbox update` |
+| **OS SUPPORT: ends in N days** | The Ubuntu release is close to end of life | Take a Vultr snapshot, then `sudo do-release-upgrade` (or redeploy on the next LTS and restore) |
+| **intrusion prevention events** | Suricata blocked or flagged traffic for a named device | `sudo secbox ips alerts`, `sudo secbox traffic <device>`; quarantine the device if unsure |
+| **Upload anomaly** | A device sent much more data than usual | `sudo secbox traffic <device> 24`; `sudo secbox quarantine <device>` |
+| **backup restore test FAILED** / **Backup: FAILED** | Backups aren't restorable | `sudo secbox backup`, then `sudo secbox backup-test` |
+| **system programs modified** | Installed programs differ from Ubuntu's originals (debsums) | Check whether you installed anything manually; otherwise treat as compromised |
+| **protected domain not blocked: …** (in the log / blocklist-update output) | A blocklist tried to block a name SecBox needs (Ubuntu updates, its DNS upstreams, rule and list sources, the phone-alert server). It was skipped on purpose, so a bad or poisoned list can't cut the server off. | Nothing. If a list keeps doing this, remove that source from `BLOCKLIST_EXTRA` |
+| **blocklist update failed** | A list source didn't download; the previous list stays active | Usually temporary. `sudo secbox blocklist-update` shows which source failed. |
+
+**If you believe the server is compromised:**
+1. Quarantine nothing, delete nothing. First `sudo secbox ssh-vpn-only on`, and revoke devices you don't recognise (`sudo secbox remove …`).
+2. Download evidence: `sudo secbox events`, `/var/log/audit/`, `/var/log/sudo.log`, and `journalctl --verify --verify-key=<your key>`.
+3. Rotate secrets: device keys (re-add the devices), your SSH key, and the Vultr password.
+4. The safest recovery is a **fresh server**: deploy, run the installer, and restore only the SecBox settings backup (section 13).
+
+---
+
+## 12. Updates and the QA process
+
+Security patches install automatically every day. If one needs a reboot, it happens at `REBOOT_TIME` (default 17:30 UTC, which is 3:30 am in Brisbane).
+
+For everything else, and monthly, use updates with QA:
+```bash
+sudo secbox update
+```
+1. **Self-test before**: about 45 PASS/FAIL checks across the services, VPN, firewall, DNS, leak protection, intrusion prevention, SSH, audit, AppArmor, self-protection, Essential Eight app control and availability.
 2. **Safety backup** of all settings and keys.
-3. **Show the change** (for example, the list of package updates) and ask before applying it.
+3. **Show the change** (the list of updates) and ask before applying it.
 4. **Apply.**
 5. **Self-test after.** Anything that passed before but fails now is reported as **QA FAILED**, with rollback steps and a phone alert. To roll back, choose *Restore* (settings) or restore a Vultr snapshot (packages).
 
-Restore is protected too:
-- It checks that the backup only contains SecBox settings.
+Threat signatures (Suricata) and blocklists update weekly. The automatic schedule:
+
+| When | What |
+|---|---|
+| Every 15 minutes | Health check: services, firewall, DNS, tamper detection, rogue VPN peers, watchdog, live SSH/kernel settings |
+| Hourly | Upload & leak monitor, intrusion-prevention alert scan |
+| Daily, about 5 am Brisbane | File integrity (AIDE), sealed-journal verification, encrypted backup, patch window and OS-support checks, inactive admins, **daily report** |
+| Weekly, Monday about 2 am Brisbane | Blocklist refresh, threat-signature update, Lynis audit, **backup restore test**, **Essential Eight gateway report**, debsums program check |
+| Daily | Automatic security patches; reboot at 3:30 am Brisbane only if needed |
+
+---
+
+## 13. Backup and recovery
+
+| Level | How |
+|---|---|
+| **Whole server** | Vultr Auto Backups / Snapshots. Restore from the Vultr dashboard. *(This is your offsite copy for the Essential Eight.)* |
+| **SecBox config and keys** | An encrypted file in `/var/backups/secbox/` every day (AES-256, 14 kept, root-only), **restore-tested weekly** |
+| **Download a copy** | `sudo secbox backup --export`, then `scp secadmin@IP:secbox-*.tar.gz.gpg .` |
+
+**Restore settings on the same server:** panel → Updates, QA & backups → Restore, or:
+```bash
+sudo secbox backups                # list
+sudo secbox restore                # newest (asks you to type RESTORE)
+sudo secbox restore <file>
+```
+Restore is protected:
+- It accepts only plain files and folders under the paths SecBox itself backs up (WireGuard, SecBox, DNS, firewall, SSH, fail2ban, audit and kernel settings). A backup containing anything else, such as files for `sudoers.d` or `cron.d`, symlinks or `..` paths, is refused.
 - It backs up the current state first.
-- It validates the SSH config before restarting SSH, then runs the self-test.
+- It validates the SSH config before restarting SSH.
+- It runs the self-test afterwards.
 
-**Monthly routine (about 10 minutes):**
-- *Updates, QA & backups → Check & install updates*
-- *Device security review* for each device
-- *Security events*: any login you don't recognise?
-- *Export* a backup to your computer
+**Restore onto a new server:**
+```bash
+gpg -d secbox-*.tar.gz.gpg | sudo tar -C / -xzf -    # asks for your backup passphrase
+sudo bash secbox-install.sh                           # re-applies everything, keeps your keys
+```
+If the new server has a different IP, update `SERVER_ENDPOINT` in `/etc/secbox/secbox.env` and re-add the devices. Better still, use a **Vultr Reserved IP** so the address never changes.
 
-## 8. Everyday commands
+---
 
+## 14. Routine checklists
+
+**Every day (automatic):** read the daily report on your phone. If it doesn't arrive, check the server.
+
+**Monthly (about 20 minutes):**
+- [ ] Panel → *Updates, QA & backups → Check & install updates*
+- [ ] Panel → *Monitoring → Security events*: any login or change you don't recognise?
+- [ ] Panel → *Device security review* for each device
+- [ ] Panel → *Essential Eight assessment*: work the fix list, answer open questions, then **save this month's result** with a note
+- [ ] `sudo secbox backup --export` and download it
+
+**Every 6 months:**
+- [ ] Test-restore business data from your backups (Essential Eight requirement), and record the date
+- [ ] Review who has admin access everywhere, and remove anyone who has left
+- [ ] Print the Essential Eight report for your records, insurer or adviser
+
+**Yearly:**
+- [ ] Check the Ubuntu release's support end (`sudo secbox e8` shows the days left), and plan any upgrade
+- [ ] Rotate your SSH key and sudo password
+
+---
+
+## 15. Troubleshooting & getting back in
+
+| Problem | Fix |
+|---|---|
+| **Can't SSH in at all** | Use the **Vultr web console** (Vultr → your server → *View Console*) and log in as root with the password from the Vultr dashboard. Console logins are allowed, and send a phone alert. |
+| **Locked out after `ssh-vpn-only on`** | Wait 10 minutes for the auto-revert, or use the console: `sudo secbox ssh-vpn-only off` |
+| **Locked out after `mfa enable`** | Wait 10 minutes for the auto-revert, use an emergency scratch code, or use the console: `sudo secbox mfa disable` |
+| **"Connection refused" on SSH from your own IP** | fail2ban banned you after failed logins. From the console: `sudo fail2ban-client set sshd unbanip YOUR_IP` (and `set recidive unbanip YOUR_IP`) |
+| **VPN connects but there's no internet** | `sudo secbox selftest`. Check the device isn't quarantined (`sudo secbox status`), and that the Vultr Firewall Group allows UDP 443. |
+| **A website or app is broken** | It may be blocked: `sudo secbox traffic <device> 1` shows blocks. Then `sudo secbox allow <domain>`. |
+| **A program won't run from /tmp or my home folder** | That's application control (Essential Eight). Install software properly (apt), or run scripts with their interpreter (`bash script.sh`, `python3 x.py`). Package installs lift the restriction automatically while dpkg runs. |
+| **`modprobe` fails: Operation not permitted** | The kernel module lock is active. Load the module at boot instead (add it to `MODLOCK_PRELOAD` or `/etc/modules-load.d/`), or `sudo secbox set MODULE_LOCK no` and reboot. |
+| **TAMPER ALERT after my own change** | Review it with `sudo secbox tamper-check`, then `sudo secbox seal` |
+| **The server can't resolve names** | SecBox's resolver (unbound) is down: `sudo systemctl restart unbound`. The health check also does this automatically. The original resolver config is in `/etc/resolv.conf.secbox-orig`. |
+| **WireGuard won't start on port 443** (Ubuntu 26.x) | The installer adds `net_bind_service` to the `wg-quick` AppArmor profile. Re-run the installer, or check `/etc/apparmor.d/wg-quick` (original: `wg-quick.secbox-orig`). |
+| **Install failed** | Read `/var/log/secbox-install.log`, fix the cause, and re-run (it is safe to re-run) |
+| **Self-test shows FAIL** | Each line names the protection. `sudo secbox health` auto-repairs most problems, and `journalctl -u <service>` shows details. |
+
+---
+
+## 16. Changing or undoing hardening
+
+Every hardening step can be adjusted. Run the installer again after editing settings to re-apply them.
+
+| Hardening | Change or undo |
+|---|---|
+| Kernel module lock | `sudo secbox set MODULE_LOCK no`, then reboot |
+| SMTP block for devices | `sudo secbox set SMTP_BLOCK no` |
+| DoH/DoT bypass blocking (all traffic to public resolvers) | `sudo secbox set DOH_BLOCK no` |
+| Connection cap per device | `sudo secbox set CT_LIMIT_PER_DEVICE 8192` (256–65536) |
+| DNS-rebinding protection | Remove the `private-address:` lines from `/etc/unbound/unbound.conf.d/secbox.conf`, then `sudo systemctl restart unbound` |
+| SSH unfinished-login limit | Change `PerSourceMaxStartups` in `/etc/ssh/sshd_config.d/00-secbox.conf`, then `sudo systemctl reload ssh` |
+| Apport crash reporter | `sudo sed -i 's/^enabled=0/enabled=1/' /etc/default/apport && sudo systemctl enable --now apport` (re-enables SUID core dumps) |
+| Per-device DNS logging | `sudo secbox set DNS_LOGGING no` |
+| Device isolation | `sudo secbox isolation off` (e.g. for casting or file sharing) |
+| SSH open to the internet | `sudo secbox ssh-vpn-only off` |
+| SSH MFA | `sudo secbox mfa disable` |
+| noexec on /tmp, /var/tmp, /home | Remove the `bind,…,noexec` lines from `/etc/fstab` and `/etc/apt/apt.conf.d/50secbox-noexec`, then reboot |
+| Server DNS through SecBox | `sudo cp /etc/resolv.conf.secbox-orig /etc/resolv.conf`, then `sudo secbox seal` |
+| Disabled cloud login (`linuxuser`) | `sudo usermod -U -e '' -s /bin/bash linuxuser`, or set `LOCK_CLOUD_USERS=no` before installing |
+| Classic sudo instead of sudo-rs (Ubuntu 25.10+) | `sudo update-alternatives --auto sudo` (loses the separate sudo log) |
+| Compiler restriction | `sudo dpkg-statoverride --remove <path>` (see `dpkg-statoverride --list`) |
+| Blocked kernel modules | Edit `/etc/modprobe.d/secbox-hardening.conf` |
+| Privacy level | `sudo secbox privacy standard`, `strict` or `max` |
+| Intrusion prevention | `sudo secbox ips ips`, `ids` or `off` |
+
+After any manual change, run `sudo secbox seal` so tamper detection accepts it.
+
+---
+
+## 17. Command reference
+
+All commands run as `sudo secbox <command>`.
+
+**Devices**
 | Command | Does |
 |---|---|
-| `sudo secbox status` | Overview of every protection layer and device |
-| `sudo secbox add <name>` / `remove <name>` | Add or revoke a device |
-| `sudo secbox list` | Devices, last seen, data used |
-| `sudo secbox qr <name>` / `show <name>` / `export <name>` | Get a device's config again |
-| `sudo secbox allow example.com` | Unblock a site wrongly blocked |
-| `sudo secbox block example.com` | Block a site on all devices |
-| `sudo secbox panel` | Open the control panel |
-| `sudo secbox selftest` | QA self-test: PASS/FAIL for every protection |
-| `sudo secbox update` | Install updates with QA (test → backup → update → re-test) |
-| `sudo secbox events` | Security events: logins, bans, sudo use, file changes |
-| `sudo secbox restore [file]` | Restore settings from a backup |
-| `sudo secbox traffic [device] [hours]` | What each device sends out, and where |
-| `sudo secbox quarantine <device>` / `release <device>` | Cut off or restore a device |
-| `sudo secbox privacy strict` | Tracker and telemetry blocking level |
-| `sudo secbox ips status` / `alerts` | Intrusion prevention status and events |
-| `sudo secbox audit` | Lynis hardening score and suggestions |
-| `sudo secbox aide-report` / `aide-accept` | Review or accept file changes |
-| `sudo secbox backup --export` | Make an encrypted backup to download |
-| `sudo secbox isolation off` | Let your devices see each other (e.g. casting, file sharing) |
-| `secbox help` | Everything else |
+| `add <name>` | Add a device and show its QR code |
+| `show <name>` / `qr <name> [--png]` / `export <name>` | Get a device's config again |
+| `forget-key <name>` | Wipe the device's private key from the server after import |
+| `remove <name>` | Revoke a device instantly |
+| `list` | Devices, VPN IPs, last seen, traffic |
 
-**Automatic schedule:**
-- Health check: every 15 minutes.
-- Upload and leak monitor, plus intrusion-prevention alert scan: hourly.
-- Integrity check, backup and daily report: about 5 am Brisbane time.
-- Blocklist refresh, threat-signature update and security audit: weekly, Monday about 2 am.
-- Security patches: daily, with a reboot at 3:30 am Brisbane only if needed.
+**Protection**
+| Command | Does |
+|---|---|
+| `status` | Overview of every protection layer |
+| `firewall` | Re-apply the firewall from settings |
+| `ssh-vpn-only on\|confirm\|off` | Close SSH to the internet (10-minute safety net) |
+| `isolation on\|off` | Block or allow devices talking to each other |
+| `blocklist-update` | Refresh DNS blocklists now |
+| `allow <domain>` / `block <domain>` | Never block / always block a domain |
+| `privacy standard\|strict\|max` | Tracker and telemetry blocking level |
+| `ips status\|alerts [hours]\|update\|ips\|ids\|off` | Intrusion prevention |
+| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `CT_LIMIT_PER_DEVICE`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SMTP_BLOCK`, `MODULE_LOCK` |
+
+**Data flow**
+| Command | Does |
+|---|---|
+| `traffic [device] [hours]` | What each device sends out, and to where |
+| `quarantine <device>` / `release <device>` | Cut off or restore a device |
+| `flowguard` | Run the upload/leak and DNS-tunnelling monitor now (hourly automatically) |
+
+**Monitoring**
+| Command | Does |
+|---|---|
+| `health` | Health check + self-protection (every 15 minutes automatically) |
+| `daily` / `weekly` | Run the daily or weekly jobs now |
+| `events` | Security events: logins, bans, sudo use, file changes |
+| `audit` | Lynis hardening score |
+| `aide-report` / `aide-accept` | File-integrity report / accept the current files |
+| `test-alert` | Send a test phone alert |
+
+**Self-protection**
+| Command | Does |
+|---|---|
+| `tamper-check` | Check for tampering now |
+| `seal` | Accept the current state as trusted |
+
+**Essential Eight**
+| Command | Does |
+|---|---|
+| `e8` | Essential Eight technical check of the gateway |
+| `e8-assess score\|fixes\|save\|history\|report\|profile\|device\|questions\|answer\|answers` | Business assessment (see [10.2](#102-the-whole-business-the-essential-eight-assessment)) |
+| `mfa enable [--new]\|confirm\|disable\|status` | SSH multi-factor authentication |
+| `backup-test` | Prove the newest backup restores |
+
+**QA, updates and recovery**
+| Command | Does |
+|---|---|
+| `panel` | The control panel |
+| `selftest` | Full QA self-test |
+| `update [--yes]` | Updates with QA |
+| `backup [--export]` / `backups` / `restore [file]` | Backups |
+| `help` | Everything |
 
 ---
 
-## 9. Backup and recovery
-- **Whole-server:** Vultr Auto Backups / Snapshots. Restore from the Vultr dashboard.
-- **SecBox config and keys:** an encrypted file in `/var/backups/secbox/` every day. Restore on the same server from the panel, or with `sudo secbox restore`. Download a copy with `sudo secbox backup --export` and `scp`.
-- **Restore onto a new server:**
-  ```bash
-  gpg -d secbox-*.tar.gz.gpg | sudo tar -C / -xzf -    # asks for your backup passphrase
-  sudo bash secbox-install.sh                           # re-applies everything, keeps your keys
-  ```
-  If the new server has a different IP, update `SERVER_ENDPOINT` in `/etc/secbox/secbox.env` and re-add the devices. Or better, use a **Vultr Reserved IP** so the address never changes.
+## 18. Settings reference
+
+### Installer settings
+Set these in the SETTINGS block at the top of `secbox-install.sh`, or as environment variables.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ADMIN_USER` | `secadmin` | Your login name |
+| `SSH_PUBKEY` | *(empty)* | Your public key. If empty, the key selected at Vultr deploy is used. |
+| `SSH_PORT` | `22` | Admin SSH port |
+| `WG_PORT` | `443` | VPN port (UDP) |
+| `FIRST_DEVICES` | *(empty)* | e.g. `"phone laptop"`, to pre-create profiles |
+| `NTFY_TOPIC` / `NTFY_SERVER` | random / `https://ntfy.sh` | Phone alerts |
+| `CLIENT_ISOLATION` | `yes` | Devices can't reach each other |
+| `REBOOT_TIME` | `17:30` (UTC) | Auto-reboot time after kernel patches |
+| `SERVER_ENDPOINT` | auto | Public IP or hostname devices connect to |
+| `PRIVACY_LEVEL` | `auto` | `standard` / `strict` / `max` (auto = strict on 2 GB+) |
+| `IPS_MODE` | `auto` | `ips` / `ids` / `off` (auto = ips on 2 GB+) |
+| `UPLOAD_ALERT_MB` | `500` | Hourly upload alert threshold per device |
+| `AUTO_QUARANTINE` | `no` | Cut off a device automatically on suspicious upload or DNS tunnelling |
+| `CT_LIMIT_PER_DEVICE` | `4096` | Max open connections per device |
+| `DOH_BLOCK` | `yes` | Block DNS-filter bypass (DoH/DoT/DoQ and alternate-port DNS to public resolvers) |
+| `DNS_LOGGING` | `yes` | Record which services each device contacts |
+| `BLOCKLIST_EXTRA` | *(empty)* | Extra blocklist URLs |
+| `MODULE_LOCK` | `yes` | Lock kernel module loading after boot |
+| `SMTP_BLOCK` | `yes` | Devices can't send mail directly on port 25 |
+| `LOCK_CLOUD_USERS` | `yes` | Disable unused default cloud logins |
+
+Live settings are kept in `/etc/secbox/secbox.env`. Change them with `sudo secbox set …` or the panel; re-running the installer keeps them.
 
 ---
 
-## 10. Honest limits — what else your devices need
-A VPN gateway protects your **connection**: Wi-Fi snooping, tracking, malicious domains, DNS tampering. It does **not** protect against everything, so keep doing these on each device:
+## 19. Files and locations
 
-- **Keep every device updated** and turn on automatic updates.
+| Path | What |
+|---|---|
+| `/usr/local/sbin/secbox`, `secbox-panel`, `secbox-e8` | The tools |
+| `/etc/secbox/secbox.env` | Settings |
+| `/etc/secbox/clients/` | Device profiles |
+| `/etc/secbox/backup.key`, `journal-verify.key` | Backup passphrase, log-seal verification key (root-only) |
+| `/etc/wireguard/wg0.conf` | The VPN server |
+| `/etc/nftables.conf` | Generated firewall (don't edit; use `secbox firewall`) |
+| `/etc/unbound/` | Filtering DNS resolver and blocklist |
+| `/var/lib/secbox/` | State: tamper seal, health, reports, per-device data, last logins |
+| `/var/lib/secbox/e8/` | Essential Eight assessment answers, profile and history |
+| `/var/backups/secbox/` | Encrypted backups |
+| `/var/log/secbox-install.log` | Install log |
+| `/var/log/sudo.log`, `/var/log/audit/` | Privileged-action logs |
+| `/var/log/suricata/eve.json` | Intrusion-prevention events |
+
+---
+
+## 20. Testing
+
+SecBox ships with an end-to-end test suite that runs against a live server:
+```bash
+sudo bash tests/run-e2e.sh
+```
+It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **127 checks** through the tunnels and removes everything afterwards:
+
+- **VPN:** tunnel, exit IP, IPv6 inside the tunnel, pre-shared keys
+- **DNS:** filtering (ads, Windows telemetry, threat intel), DNSSEC, Firefox/iCloud canaries, DoH hostnames
+- **No bypass:** plain DNS, DoT and DoH bypass blocked
+- **Isolation:** device isolation, metadata and private-network blocking
+- **Device controls:** quarantine and release, allow and block, SMTP blocked while 587 works
+- **Suricata:** detection *and* blocking (a real trojan-signature request is dropped); alerts name the right device
+- **Monitoring:** per-device monitoring, upload guard
+- **SSH:** password and root refused, weak ciphers and key exchange refused, post-quantum key exchange, fail2ban, `ssh-vpn-only` with auto-revert
+- **Backups:** encrypted backups, restore test, **refusal of a malicious backup**
+- **Simulated intruders:** planted SSH key, cron job, startup service, SUID shell, `ld.so.preload` hook. All are detected.
+- **Automatic repair:** injected VPN peer removed, firewall hole closed, switched-off monitoring re-enabled
+- **Hardening:** server DNS filtered, blocked modules, noexec everywhere, cron and compiler restrictions, disabled cloud login, console login alerts, sealed logs, module lock
+- **Essential Eight:** app control, apt still working, `su` restriction, last-login tracking, backup restore test, a **real MFA login** with a live authenticator code (wrong code refused, key alone refused), auto-revert
+- **Control panel:** the Essential Eight screens driven with scripted key presses (`tests/panel-e8-test.sh`)
+
+### Attack simulation
+
+```bash
+sudo bash tests/run-attacks.sh
+```
+Plays three attackers against the live gateway (**58 attacks**) and checks each one is stopped:
+
+- **A compromised VPN device:** address spoofing inside the tunnel, port scan of the gateway, DNS-filter bypass (alternate ports, DoQ, HTTP/3, IPv6 DoH), reaching metadata, multicast and reserved ranges, IPv6 spam, DNS flood, connection-table exhaustion, SSH flooding and pre-login slot hogging, DNS tunnelling, and a revoked device trying to stay connected
+- **A malicious website:** DNS rebinding toward loopback, private ranges, `0.0.0.0` and the gateway
+- **An outside attacker:** SSH brute force from an untrusted address (it must get banned), plus a check that only the VPN port and SSH listen on the internet
+- **An intruder with the admin's login:** reading keys without sudo, password-less sudo, user namespaces, SUID core dumps, world-writable files, command injection via device names, domains and settings, and stopping unbound, fail2ban or Suricata (the health check must restart them)
+- **A poisoned supply chain:** a blocklist that tries to block security updates or phone alerts, and tampered backups that drop files into `sudoers.d` or plant symlinks
+
+Floods are small and go to TEST-NET addresses or the gateway itself; test bans are lifted and all temporary rules are removed afterwards. The DNS-tunnelling test sends one real phone alert.
+
+Test devices are named `testa`/`testb` and removed at the end. The test briefly toggles quarantine, VPN-only SSH and MFA, and restores them. The MFA test needs `apt install oathtool sshpass`. SSH login tests use the admin key at `/root/secbox-key/id_ed25519` (override with `SECBOX_TEST_KEY=/path`). When SSH MFA is on, they answer the code prompt automatically from the admin's authenticator secret. If no key is present, they are skipped with a note.
+
+---
+
+## 21. Development
+
+| File | Purpose |
+|---|---|
+| `src/install-template.sh` | Installer (with placeholders for the tools) |
+| `src/secbox` | The `secbox` command |
+| `src/secbox-panel` | The control panel (whiptail) |
+| `src/secbox-e8` | The Essential Eight assessment engine |
+| `src/build.sh` | Embeds the tools into the single-file `secbox-install.sh` |
+| `tests/` | End-to-end, panel and attack-simulation tests |
+
+After editing anything in `src/`:
+```bash
+cd src && bash build.sh          # regenerates ../secbox-install.sh and syntax-checks it
+```
+Then deploy to a test server, run the installer, and run `sudo bash tests/run-e2e.sh`.
+
+Conventions:
+- Every `secbox` command validates input.
+- Commands that change protected files re-seal them.
+- Use `has` instead of `grep -q` in pipelines (`set -o pipefail` + SIGPIPE).
+- Every new protection gets a self-test line and an end-to-end test.
+
+### Ubuntu version notes
+Ubuntu 25.10+ differs from 24.04 in ways the installer handles automatically:
+- **sudo-rs** is the default sudo. SecBox switches to classic sudo for its audit log.
+- A **wg-quick AppArmor profile** blocks ports below 1024. SecBox grants `net_bind_service` so the VPN can use 443.
+- **aide-common** is no longer pulled in by `aide`.
+- **OpenSSH 10** prints `sshd -T` keys in CamelCase.
+- **apport** sets `fs.suid_dumpable=2` when it starts, overriding sysctl. SecBox disables it.
+- **systemd 261** misreports forward-secure seals on rotated and per-user journal files. SecBox uses a single sealed system journal (`SplitMode=none`) and ignores only that known false positive.
+
+---
+
+## 22. Security model and honest limits
+
+SecBox protects your **connection** and your **server**, and gives you a clear picture of your business's Essential Eight position. It does not replace security on each device. Keep doing these:
+
+- **Keep every device updated** with automatic updates on (the device review and the Essential Eight assessment track this).
 - **Disk encryption:** BitLocker on Windows, FileVault on Mac. Phones are encrypted when they have a passcode.
 - **Antivirus/EDR:** Microsoft Defender is good on Windows.
-- **A password manager and 2FA** on every important account, especially email, banking and Vultr.
-- **Phishing:** blocklists catch known-bad sites, but not brand-new ones. Think before you click.
-- The VPN server knows which sites your devices visit (it has to, in order to route traffic). That's why it's *your* server, with query logging turned off.
+- **A password manager and MFA** on every important account, especially email, banking and Vultr.
+- **Phishing:** blocklists catch known-bad sites, not brand-new ones. Think before you click.
+- **DNS-tunnelling detection is a heuristic.** Slow or low-volume tunnels can stay under the threshold, and DNS-filter bypass blocking covers *known* public resolvers, not every private DoH server on the internet. Suricata and the upload guard are the backstops.
+- **The VPN server knows which sites your devices visit** (it has to, to route traffic). That's why it's *your* server.
+- **Someone with full control of your Vultr account** can bypass everything on the server. Protect that account with 2FA.
+- **Self-protection is tamper-*evident*, not tamper-*proof*.** A root attacker can eventually defeat any on-box check. SecBox makes that noisy (phone alerts, sealed logs, immutable audit rules) and removes the easy persistence routes. If the daily report stops, look.
+- **The Essential Eight assessment is a self-assessment** based on your answers and SecBox's checks. It is not an independent audit or certification. Higher maturity levels (two and three) need additional controls (centrally managed application control, phishing-resistant MFA everywhere, privileged access management) that are beyond this tool.
 
-No system is unbreakable. SecBox applies recognised hardening standards (CIS-style controls and Lynis auditing) and layers defenses, so one failure doesn't expose you. Run `sudo secbox audit` to see the score, and review its suggestions.
+No system is unbreakable. SecBox applies recognised hardening standards (CIS-style controls, Lynis auditing, the ACSC Essential Eight) and layers its defences so that one failure doesn't expose you.
+
+Licence: see `LICENSE`.
