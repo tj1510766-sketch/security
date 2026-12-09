@@ -146,7 +146,7 @@ Root login over SSH is now disabled. You can always get emergency access through
 
 ### 3.7 Check everything works
 ```bash
-sudo secbox selftest      # about 45 PASS/FAIL checks, all should PASS
+sudo secbox selftest      # about 50 PASS/FAIL checks, all should PASS
 sudo secbox status        # overview of every protection layer
 sudo reboot               # recommended once: loads the new kernel, locks audit rules, engages the module lock
 ```
@@ -249,6 +249,7 @@ sudo secbox panel
 | **Data & leak protection** | Per-device data reports, quarantine and release, privacy level, intrusion-prevention mode and events, upload alert threshold, auto-quarantine, DoH blocking |
 | **Protection settings** | Close or reopen SSH to the internet, device isolation, refresh blocklists, allow or block a website |
 | **Monitoring, alerts & logs** | Health check, Essential Eight gateway check, **tamper check**, MFA status, **backup restore test**, security events, daily report, Lynis audit, file integrity, test alert |
+| **Vulnerability scan** | Run a scan, view the report, fix one finding, fix all safe findings (always asks first), scan history, export the printable report. See [section 12](#vulnerability-scan-secbox-vulnscan). |
 | **Updates, QA & backups** | QA self-test, updates with QA, backup, list, export, restore |
 
 Risky actions ask before they run (revoke, restore and accepting file changes default to **No**), and everything is logged.
@@ -462,6 +463,13 @@ Assessment data is kept in `/var/lib/secbox/e8/` (root-only) and included in not
 | **backup restore test FAILED** / **Backup: FAILED** | Backups aren't restorable | `sudo secbox backup`, then `sudo secbox backup-test` |
 | **system programs modified** | Installed programs differ from Ubuntu's originals (debsums) | Check whether you installed anything manually; otherwise treat as compromised |
 | **protected domain not blocked: …** (in the log / blocklist-update output) | A blocklist tried to block a name SecBox needs (Ubuntu updates, its DNS upstreams, rule and list sources, the phone-alert server). It was skipped on purpose, so a bad or poisoned list can't cut the server off. | Nothing. If a list keeps doing this, remove that source from `BLOCKLIST_EXTRA` |
+| **… is bypassing SecBox DNS** | A device tried encrypted DNS (DoH) to a public resolver (*blocked*), its encrypted DNS got through (*leaked*), or it sent lots of traffic with no look-ups through SecBox. Usually a browser's "secure DNS" setting. | Turn off "Use secure DNS" / "DNS over HTTPS" in that device's browser (Chrome/Edge: Settings → Privacy → Security; Firefox: Settings → Privacy → DNS over HTTPS = Off). `sudo secbox doh-refresh` blocks newly seen provider addresses. |
+| **encrypted-DNS block list changed** | The daily refresh learned new addresses for DoH providers and blocked them | Nothing |
+| **new vulnerabilities** | The weekly scan found new Critical or High findings on this server | `sudo secbox vulnscan report`, then fix: `sudo secbox vulnscan fix <id>` (add `--dry-run` first to see the change) |
+| **SECURITY UPDATES OVERDUE / DUE SOON** (daily report) | A pending security update is close to its deadline (48 h if exploited) | `sudo secbox vulnscan fix --all-safe` or `sudo secbox update` |
+| **vulnscan fixes applied** / **vulnscan fix FAILED (rolled back)** | A fix you started passed QA / broke a check and was undone automatically | If failed: read the alert's "Broken checks", then `sudo secbox selftest` |
+| **vulnscan fix reverted** | A risky fix wasn't confirmed within 10 minutes, so it was undone | If you can still log in, re-run it and confirm with `sudo secbox vulnscan confirm` |
+| **vulnerability scan failed** | The weekly scan didn't run | `sudo secbox vulnscan run`; if the data download fails, `sudo secbox vulnscan run --refresh` later |
 | **blocklist update failed** | A list source didn't download; the previous list stays active | Usually temporary. `sudo secbox blocklist-update` shows which source failed. |
 
 **If you believe the server is compromised:**
@@ -480,7 +488,7 @@ For everything else, and monthly, use updates with QA:
 ```bash
 sudo secbox update
 ```
-1. **Self-test before**: about 45 PASS/FAIL checks across the services, VPN, firewall, DNS, leak protection, intrusion prevention, SSH, audit, AppArmor, self-protection, Essential Eight app control and availability.
+1. **Self-test before**: about 50 PASS/FAIL checks across the services, VPN, firewall, DNS, leak protection, intrusion prevention, SSH, audit, AppArmor, self-protection, Essential Eight app control, vulnerability scanning and availability.
 2. **Safety backup** of all settings and keys.
 3. **Show the change** (the list of updates) and ask before applying it.
 4. **Apply.**
@@ -788,9 +796,9 @@ It creates two **simulated devices**: network namespaces running real WireGuard 
 ```bash
 sudo bash tests/run-attacks.sh
 ```
-Plays three attackers against the live gateway (**58 attacks**) and checks each one is stopped:
+Plays three attackers against the live gateway (**73 attacks**) and checks each one is stopped:
 
-- **A compromised VPN device:** address spoofing inside the tunnel, port scan of the gateway, DNS-filter bypass (alternate ports, DoQ, HTTP/3, IPv6 DoH), reaching metadata, multicast and reserved ranges, IPv6 spam, DNS flood, connection-table exhaustion, SSH flooding and pre-login slot hogging, DNS tunnelling, and a revoked device trying to stay connected
+- **A compromised VPN device:** address spoofing inside the tunnel, port scan of the gateway, DNS-filter bypass (alternate ports, DoQ, HTTP/3, IPv6 DoH, browser DoH by name and by learned address), reaching metadata, multicast and reserved ranges, IPv6 spam, DNS flood, connection-table exhaustion, SSH flooding and pre-login slot hogging, DNS tunnelling, and a revoked device trying to stay connected
 - **A malicious website:** DNS rebinding toward loopback, private ranges, `0.0.0.0` and the gateway
 - **An outside attacker:** SSH brute force from an untrusted address (it must get banned), plus a check that only the VPN port and SSH listen on the internet
 - **An intruder with the admin's login:** reading keys without sudo, password-less sudo, user namespaces, SUID core dumps, world-writable files, command injection via device names, domains and settings, and stopping unbound, fail2ban or Suricata (the health check must restart them)

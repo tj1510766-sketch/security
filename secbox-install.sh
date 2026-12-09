@@ -4732,7 +4732,7 @@ def check_pending(F, ctx):
         F.append(finding(
             f"PENDING-{n}", sev, f"Security update waiting: {n} ({waited_h}h, {state})",
             f"A security update for {n} is available but not installed yet.",
-            f"Essential Eight sets a deadline: {limit // 24 if limit >= 48 else limit} {'days' if limit >= 48 and limit != 48 else 'hours' if limit == 48 else 'days'} for this one"
+            f"Essential Eight sets a deadline: {f'{limit} hours' if limit <= 48 else f'{limit // 24} days'} for this one"
             + (" (actively exploited: 48 hours)." if is_kev else ".") + " Automatic updates normally install it within 12 hours; if it waits longer, something is stopping them.",
             [f"installed: {installed_packages().get(n, '?')} -> available: {cv} (security)",
              f"waiting {waited_h} hours (limit {limit}h): {state}"] + [f"fixes {v['cve']} ({v['priority']})" for v in vs[:10]],
