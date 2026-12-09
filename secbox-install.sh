@@ -385,6 +385,9 @@ cmd_remove() {
   local name=${1:-}; valid_name "$name"
   with_lock
   grep -qx "# BEGIN_PEER $name" "$WG_CONF" || die "no device named '$name'"
+  # Lift any quarantine first, so its address isn't left blocked for the next device
+  # that gets it, and a later device with the same name doesn't start out quarantined.
+  grep -qw "$name" <<<"${QUARANTINE//,/ }" && quarantine_set "$name" off
   sed -i "/^# BEGIN_PEER ${name}\$/,/^# END_PEER ${name}\$/d" "$WG_CONF"
   # tidy runs of blank lines
   cat -s "$WG_CONF" >"$WG_CONF.tmp" && cat "$WG_CONF.tmp" >"$WG_CONF" && rm -f "$WG_CONF.tmp"
@@ -433,6 +436,165 @@ ip_to_dev() { # VPN IP -> device name
 DOH4="1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2, 1.1.1.3, 1.0.0.3, 8.8.8.8, 8.8.4.4, 9.9.9.9, 149.112.112.112, 9.9.9.10, 149.112.112.10, 9.9.9.11, 149.112.112.11, 208.67.222.222, 208.67.220.220, 208.67.222.123, 208.67.220.123, 94.140.14.14, 94.140.15.15, 94.140.14.140, 94.140.14.141, 76.76.2.0/24, 76.76.10.0/24, 45.90.28.0/24, 45.90.30.0/24, 185.228.168.9, 185.228.169.9, 185.228.168.168, 185.228.169.168, 194.242.2.2, 194.242.2.3, 194.242.2.4, 194.242.2.9, 86.54.11.1, 86.54.11.100"
 DOH6="2606:4700:4700::1111, 2606:4700:4700::1001, 2606:4700:4700::1112, 2606:4700:4700::1002, 2606:4700:4700::1113, 2606:4700:4700::1003, 2001:4860:4860::8888, 2001:4860:4860::8844, 2620:fe::fe, 2620:fe::9, 2620:fe::10, 2620:fe::11, 2620:119:35::35, 2620:119:53::53, 2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff, 2a07:a8c0::/32, 2a07:a8c1::/32, 2a0d:2a00:1::, 2a0d:2a00:2::, 2a07:e340::2, 2a07:e340::3, 2a07:e340::4"
 
+# Encrypted-DNS providers by NAME. The fixed addresses above miss the ones browsers really
+# use: Chrome/Firefox/Windows look up e.g. cloudflare-dns.com and connect to whatever it
+# returns (104.16.248.249, not 1.1.1.1). So:
+#  - DOH_ZONES are always refused by SecBox DNS, with every sub-domain. A browser that cannot
+#    find its DoH server falls back to the system resolver, which is SecBox.
+#  - DOH_IP_HOSTS have their current addresses looked up daily ('secbox doh-refresh') and
+#    added to the firewall's doh4/doh6 sets. Only names that serve nothing but DNS belong
+#    here — never a name on a shared CDN front end (e.g. dns.google.com), or blocking its
+#    addresses would break ordinary websites.
+# Add your own names (one per line) in /etc/secbox/doh-hosts.txt; never-block addresses in
+# /etc/secbox/doh-ip-allow.txt.
+DOH_ZONES="cloudflare-dns.com one.one.one.one dns.google dns.google.com
+  dns.quad9.net dns9.quad9.net dns10.quad9.net dns11.quad9.net dns12.quad9.net
+  doh.opendns.com dns.opendns.com doh.familyshield.opendns.com doh.sandbox.opendns.com dns.umbrella.com
+  dns.adguard-dns.com family.adguard-dns.com unfiltered.adguard-dns.com
+  dns.adguard.com dns-family.adguard.com dns-unfiltered.adguard.com
+  dns.nextdns.io doh.cleanbrowsing.org dns.mullvad.net doh.mullvad.net
+  dns.controld.com freedns.controld.com doh.dns.sb dns.alidns.com doh.pub dns.pub
+  dns0.eu doh.libredns.gr dns.switch.ch dns.digitale-gesellschaft.ch doh.ffmuc.net
+  doh.applied-privacy.net odvr.nic.cz dns.twnic.tw doh.360.cn doh.xfinity.com"
+DOH_IP_HOSTS="cloudflare-dns.com mozilla.cloudflare-dns.com chrome.cloudflare-dns.com
+  security.cloudflare-dns.com family.cloudflare-dns.com one.one.one.one dns.google
+  dns.quad9.net dns10.quad9.net dns11.quad9.net doh.opendns.com doh.familyshield.opendns.com
+  dns.adguard-dns.com family.adguard-dns.com unfiltered.adguard-dns.com dns.nextdns.io
+  doh.cleanbrowsing.org dns.mullvad.net base.dns.mullvad.net adblock.dns.mullvad.net all.dns.mullvad.net
+  dns.controld.com freedns.controld.com doh.dns.sb dns.alidns.com doh.pub dns0.eu"
+# Ordinary websites on the big shared networks: an address these return is never blocked,
+# even if a DoH name starts pointing at it.
+DOH_SHARED_CHECK="www.cloudflare.com cloudflare.com www.google.com google.com www.gstatic.com"
+DOH_MAX_ADDRS=8      # a DoH name with more addresses than this looks like a shared pool: skipped
+DOH_DIR="$STATE_DIR/doh"
+UNBOUND_DOH="${SECBOX_UNBOUND_DOH:-/etc/unbound/secbox-doh.conf}"
+
+doh_extra_hosts() { [[ -s $ETC_DIR/doh-hosts.txt ]] || return 0
+  sed 's/#.*//' "$ETC_DIR/doh-hosts.txt" | tr 'A-Z' 'a-z' | tr -d ' \t\r' | grep -E '^[a-z0-9-]+(\.[a-z0-9-]+)+$' || true; }
+doh_zones()    { { printf '%s\n' $DOH_ZONES; doh_extra_hosts; } | sort -u; }
+doh_ip_hosts() { { printf '%s\n' $DOH_IP_HOSTS; doh_extra_hosts; } | sort -u; }
+# Addresses learned by doh-refresh, as an nft element list (", "-separated); empty if none.
+doh_learned() { [[ -s $DOH_DIR/learned$1 ]] && paste -sd, "$DOH_DIR/learned$1" | sed 's/,/, /g' || true; }
+doh_set_elems() { # 4|6 -> fixed + learned addresses
+  local fixed; [[ $1 == 4 ]] && fixed=$DOH4 || fixed=$DOH6
+  local l; l=$(doh_learned "$1"); echo "${fixed}${l:+, $l}"
+}
+
+# Ask Quad9 directly over DNS-over-TLS (SecBox's own resolver refuses these names on purpose).
+# Prints the addresses; fails only if no server answered.
+doh_lookup() { # name A|AAAA
+  local s out re
+  [[ $2 == A ]] && re='^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || re='^[0-9a-f]*:[0-9a-f:]+$'
+  for s in 9.9.9.9 149.112.112.112; do
+    out=$(dig +tls +time=4 +tries=1 @"$s" "$1" "$2" 2>/dev/null) || continue
+    grep -qE 'status: (NOERROR|NXDOMAIN)' <<<"$out" || continue
+    awk -v t="$2" '$4 == t {print tolower($5)}' <<<"$out" | grep -E "$re" || true
+    return 0
+  done
+  return 1
+}
+
+write_doh_zones() { # refuse every DoH provider name at DNS; restart unbound only if it changed
+  local tmp; tmp=$(mktemp)
+  { echo "# SecBox: encrypted-DNS (DoH/DoT) provider names, always refused so browsers and"
+    echo "# apps fall back to SecBox DNS. Generated by 'secbox doh-refresh' — add names in"
+    echo "# /etc/secbox/doh-hosts.txt, not here."
+    echo "server:"
+    doh_zones | awk '{printf "  local-zone: \"%s.\" always_nxdomain\n", $1}'
+  } >"$tmp"
+  if [[ -f $UNBOUND_DOH ]] && cmp -s "$tmp" "$UNBOUND_DOH"; then rm -f "$tmp"; return 0; fi
+  local old=""; [[ -f $UNBOUND_DOH ]] && { old=$(mktemp); cp -p "$UNBOUND_DOH" "$old"; }
+  install -m 644 "$tmp" "$UNBOUND_DOH"; rm -f "$tmp"
+  if ! unbound-checkconf >/dev/null 2>&1; then
+    warn "DoH name list rejected by unbound-checkconf; restoring previous"
+    if [[ -n $old ]]; then mv "$old" "$UNBOUND_DOH"; else rm -f "$UNBOUND_DOH"; fi
+    return 1
+  fi
+  rm -f "$old"
+  systemctl is-active --quiet unbound && systemctl restart unbound
+  return 0
+}
+
+# Cut connections devices already have open to blocked DoH addresses: the firewall accepts
+# established connections before it checks the DoH sets, and a browser keeps one DoH
+# connection open for hours.
+doh_cut_open() {
+  command -v conntrack >/dev/null || return 0
+  local src dst
+  conntrack -L -f ipv4 2>/dev/null | grep -oE "^.*src=${WG_NET4_PREFIX//./\\.}\.[0-9]+ dst=[0-9.]+" |
+    grep -oE 'src=[0-9.]+ dst=[0-9.]+' | sort -u | while read -r src dst; do
+      nft get element inet secbox doh4 "{ ${dst#dst=} }" >/dev/null 2>&1 &&
+        conntrack -D -s "${src#src=}" -d "${dst#dst=}" >/dev/null 2>&1 || true
+    done
+  return 0
+}
+
+cmd_doh_refresh() {
+  need_root doh-refresh; load_env
+  local quiet=${1:-} h t f out shared ok n first=no
+  install -d -m 700 "$DOH_DIR" "$DOH_DIR/hosts"
+  [[ -f $DOH_DIR/learned4 ]] || first=yes
+  write_doh_zones || true
+
+  # addresses shared with ordinary websites (never block), plus the admin's exceptions
+  shared=$(for h in $DOH_SHARED_CHECK; do doh_lookup "$h" A || true; doh_lookup "$h" AAAA || true; done
+           [[ -s $ETC_DIR/doh-ip-allow.txt ]] && sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$ETC_DIR/doh-ip-allow.txt")
+
+  local hosts failed="" skipped=""; hosts=$(doh_ip_hosts)
+  for h in $hosts; do
+    out=""; ok=0
+    for t in A AAAA; do
+      f=$(doh_lookup "$h" "$t") && { ok=1; out+="$f"$'\n'; }
+    done
+    if (( ! ok )); then failed+="$h "; continue; fi     # keep its last known addresses
+    out=$(sed '/^$/d' <<<"$out" | sort -u)
+    n=$(grep -c . <<<"$out" || true)
+    if (( n > DOH_MAX_ADDRS )); then skipped+="$h($n) "; out=""; fi
+    [[ -n $shared && -n $out ]] && out=$(grep -vxFf <(printf '%s\n' "$shared") <<<"$out" || true)
+    printf '%s\n' "$out" | sed '/^$/d' >"$DOH_DIR/hosts/$h"
+  done
+  # forget names no longer on the list
+  for f in "$DOH_DIR"/hosts/*; do [[ -e $f ]] || continue; grep -qx "$(basename "$f")" <<<"$hosts" || rm -f "$f"; done
+
+  local new4 new6 old4 old6 added removed
+  new4=$(cat "$DOH_DIR"/hosts/* 2>/dev/null | grep -v : | sort -u || true)
+  new6=$(cat "$DOH_DIR"/hosts/* 2>/dev/null | grep : | sort -u || true)
+  old4=$(cat "$DOH_DIR/learned4" 2>/dev/null || true); old6=$(cat "$DOH_DIR/learned6" 2>/dev/null || true)
+  added=$(comm -13 <(printf '%s\n' "$old4" "$old6" | sed '/^$/d' | sort) <(printf '%s\n' "$new4" "$new6" | sed '/^$/d' | sort) | paste -sd' ')
+  removed=$(comm -23 <(printf '%s\n' "$old4" "$old6" | sed '/^$/d' | sort) <(printf '%s\n' "$new4" "$new6" | sed '/^$/d' | sort) | paste -sd' ')
+  printf '%s\n' "$new4" | sed '/^$/d' >"$DOH_DIR/learned4"
+  printf '%s\n' "$new6" | sed '/^$/d' >"$DOH_DIR/learned6"
+  date -u '+%F %T UTC' >"$DOH_DIR/last-refresh"
+
+  # apply to the live firewall without reloading it (the firewall seal covers rules, not sets)
+  if [[ $DOH_BLOCK == yes ]] && nft list set inet secbox doh4 >/dev/null 2>&1; then
+    local tx; tx=$(mktemp)
+    { echo "flush set inet secbox doh4"; echo "add element inet secbox doh4 { $(doh_set_elems 4) }"
+      echo "flush set inet secbox doh6"; echo "add element inet secbox doh6 { $(doh_set_elems 6) }"; } >"$tx"
+    if ! nft -f "$tx" 2>/dev/null; then
+      warn "could not update the DoH sets in place; rebuilding the firewall"; cmd_firewall --quiet
+    fi
+    rm -f "$tx"
+    doh_cut_open
+  fi
+
+  local by_host; by_host=$(for f in "$DOH_DIR"/hosts/*; do [[ -s $f ]] && echo "  $(basename "$f"): $(paste -sd' ' "$f")"; done)
+  logger -t secbox "doh-refresh: $(wc -l <"$DOH_DIR/learned4") v4 + $(wc -l <"$DOH_DIR/learned6") v6 learned; added: ${added:-none}; removed: ${removed:-none}; failed: ${failed:-none}; skipped: ${skipped:-none}" || true
+  if [[ $first == no && -n "$added$removed" ]]; then
+    notify "SecBox $(host): encrypted-DNS block list changed" low "shield" \
+      "DoH provider addresses changed and are blocked/unblocked automatically.${added:+ Added: $added.}${removed:+ Removed: $removed.}"
+  fi
+  if [[ $quiet != --quiet ]]; then
+    echo "$by_host"
+    info "Encrypted-DNS block: $(wc -l <"$DOH_DIR/learned4") IPv4 + $(wc -l <"$DOH_DIR/learned6") IPv6 provider addresses learned (plus the fixed list); $(doh_zones | wc -l) provider names refused at DNS"
+    [[ -n $added ]] && echo "  added:   $added"
+    [[ -n $removed ]] && echo "  removed: $removed"
+    [[ -n $failed ]] && echo "  lookup failed (kept last known): $failed"
+    [[ -n $skipped ]] && echo "  skipped, too many addresses (shared pool?): $skipped"
+  fi
+  return 0
+}
+
 render_firewall() {
   local ssh_rules="" iso_rule="" q4="" q6="" d ip doh_rules="" ips_chain=""
   for d in ${QUARANTINE//,/ }; do
@@ -442,9 +604,12 @@ render_firewall() {
   if [[ $DOH_BLOCK == yes ]]; then
     doh_rules="
     # Block DNS-filter bypass via public resolvers: DoH/DoT/DoQ and plain DNS on alternate
-    # ports (e.g. OpenDNS 5353, Quad9 9953) — devices may not talk to these addresses at all
-    iifname \"wg0\" ip daddr @doh4 drop
-    iifname \"wg0\" ip6 daddr @doh6 drop"
+    # ports (e.g. OpenDNS 5353, Quad9 9953) — devices may not talk to these addresses at all.
+    # Attempts are logged (rate-limited) so the hourly monitor can name the device.
+    iifname \"wg0\" ip daddr @doh4 limit rate 30/minute log prefix \"secbox-doh: \" level info
+    iifname \"wg0\" ip daddr @doh4 counter drop
+    iifname \"wg0\" ip6 daddr @doh6 limit rate 30/minute log prefix \"secbox-doh: \" level info
+    iifname \"wg0\" ip6 daddr @doh6 counter drop"
   fi
   if [[ $IPS_MODE != off && ${1:-} != --no-ips ]]; then
     ips_chain="
@@ -499,12 +664,12 @@ table inet secbox {
     elements = { $q6 \}}
   }
   set doh4 {
-    type ipv4_addr; flags interval;
-    elements = { ${DOH4} }
+    type ipv4_addr; flags interval; auto-merge;
+    elements = { $(doh_set_elems 4) }
   }
   set doh6 {
-    type ipv6_addr; flags interval;
-    elements = { ${DOH6} }
+    type ipv6_addr; flags interval; auto-merge;
+    elements = { $(doh_set_elems 6) }
   }
 
   set private4 {
@@ -1321,6 +1486,12 @@ cmd_daily() {
   banned=$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Total banned/{gsub(/[ \t]/,"",$2); print $2}')
   report+="SSH attackers banned (total): ${banned:-0}"$'\n'
   report+="Blocklist: $(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo '?') domains"$'\n'
+  if [[ $DOH_BLOCK == yes ]]; then
+    cmd_doh_refresh --quiet >/dev/null 2>&1 || true
+    report+="Encrypted-DNS providers blocked: $(cat "$DOH_DIR/learned4" "$DOH_DIR/learned6" 2>/dev/null | wc -l) learned addresses + fixed list"$'\n'
+  fi
+  local byp; byp=$(dns_bypass_recent 24)
+  [[ -n $byp ]] && { report+="DNS BYPASS (24h): $byp"$'\n'; prio=high; }
   reboot=no; [[ -f /var/run/reboot-required ]] && reboot=yes
   report+="Reboot pending: $reboot | Disk: $(df --output=pcent / | tail -1 | tr -d ' ') | Up: $(uptime -p | sed 's/^up //')"$'\n'
   [[ -f $STATE_DIR/lynis-score ]] && report+="Hardening score (Lynis): $(cat "$STATE_DIR/lynis-score")/100"$'\n'
@@ -1385,7 +1556,8 @@ cmd_status() {
   printf '  %-28s %s\n' "Device isolation:" "$CLIENT_ISOLATION"
   printf '  %-28s %s\n' "Privacy level:" "$PRIVACY_LEVEL"
   printf '  %-28s %s\n' "Intrusion prevention:" "$IPS_MODE"
-  printf '  %-28s %s\n' "Encrypted-DNS bypass block:" "$DOH_BLOCK"
+  printf '  %-28s %s\n' "Encrypted-DNS bypass block:" "$DOH_BLOCK$([[ $DOH_BLOCK == yes ]] && echo " ($(cat "$DOH_DIR/learned4" "$DOH_DIR/learned6" 2>/dev/null | wc -l) provider addresses learned, refreshed $(cat "$DOH_DIR/last-refresh" 2>/dev/null || echo never))")"
+  printf '  %-28s %s\n' "DNS bypass alerts (7 days):" "$(b=$(dns_bypass_recent 168 || true); echo "${b:-none}")"
   printf '  %-28s %s\n' "Upload alert threshold:" "${UPLOAD_ALERT_MB} MB/hour (auto-quarantine: $AUTO_QUARANTINE)"
   printf '  %-28s %s\n' "Quarantined devices:" "${QUARANTINE:-none}"
   printf '  %-28s %s\n' "Blocked domains:" "$(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo '?')"
@@ -1424,6 +1596,7 @@ PROTECTION
   ssh-vpn-only on|confirm|off   Close SSH to the internet (10-minute auto-undo safety net)
   isolation on|off        Block/allow VPN devices talking to each other
   blocklist-update        Refresh malware/ad/tracker DNS blocklists now
+  doh-refresh             Re-learn encrypted-DNS (DoH) provider addresses and block them (runs daily)
   allow <domain>          Never block this domain
   block <domain>          Always block this domain
 
@@ -1514,7 +1687,84 @@ cmd_flowguard() {
     fi
   done < <(wg show wg0 transfer)
   dns_tunnel_scan || true
+  dns_bypass_scan || true
   ips_alert_scan || true
+}
+
+# DNS bypass: a device that resolves names somewhere other than SecBox escapes the filter
+# (e.g. a browser set to "secure DNS: Cloudflare"). Three signs, checked every hour:
+#  1. it tried to reach a known encrypted-DNS address (the firewall blocked and logged it)
+#  2. the IPS saw it open TLS to an encrypted-DNS name, i.e. the block MISSED an address
+#  3. it moved real traffic but hardly any of its lookups reached SecBox
+# Each sign alerts once per device, then waits DNS_BYPASS_REPEAT_H hours.
+DNS_BYPASS_MB=${DNS_BYPASS_MB:-5}                    # traffic in the hour that should come with lookups
+DNS_BYPASS_MIN_LOOKUPS=${DNS_BYPASS_MIN_LOOKUPS:-5}  # fewer lookups than this = suspicious
+DNS_BYPASS_REPEAT_H=${DNS_BYPASS_REPEAT_H:-6}
+bypass_alert() { # device sign priority message
+  local stamp="$TRAFFIC_DIR/$1.bypass-$2" now; now=$(date +%s)
+  if [[ -f $stamp ]] && (( now - $(cat "$stamp") < DNS_BYPASS_REPEAT_H * 3600 )); then return 0; fi
+  echo "$now" >"$stamp"
+  logger -t secbox "dns bypass: $1 $4" || true
+  echo "$(date '+%F %H:%M') $1: dns bypass: $4" >>"$TRAFFIC_DIR/anomalies.log"
+  notify "SecBox $(host): $1 is bypassing SecBox DNS" "$3" "warning,mag" \
+    "$1 $4"$'\n'"On that device, set the browser's 'secure DNS' / 'DNS over HTTPS' to off or automatic. Details: sudo secbox traffic $1"
+}
+dns_bypass_recent() { # hours -> "pc(2) phone(1)" from the anomaly log, or nothing
+  local cut; cut=$(date -d "-$1 hours" '+%F %H:%M')
+  awk -v c="$cut" '$0 >= c && / dns bypass: / {sub(/:$/, "", $3); n[$3]++} END {for (d in n) printf "%s(%d) ", d, n[d]}' \
+    "$TRAFFIC_DIR/anomalies.log" 2>/dev/null | sed 's/ $//'
+}
+is_doh_name() { # sni -> true if it is (under) a DoH provider name
+  local z; for z in $(doh_zones); do [[ $1 == "$z" || $1 == *".$z" ]] && return 0; done; return 1; }
+dns_bypass_scan() {
+  install -d -m 700 "$TRAFFIC_DIR"
+  local f name ip cnt sni now since last ts up down mb
+  declare -A DEV BLK LOOK SEEN
+  for f in "$CLIENT_DIR"/*.conf; do
+    [[ -e $f ]] || continue
+    name=$(basename "$f" .conf); ip=$(dev_ip4 "$name"); [[ -n $ip ]] && DEV[$ip]=$name
+    ip=$(dev_ip6 "$name"); [[ -n $ip ]] && DEV[$ip]=$name
+  done
+  (( ${#DEV[@]} )) || return 0
+  # 1. blocked attempts
+  while read -r cnt ip; do [[ -n ${DEV[$ip]:-} ]] && BLK[$ip]=$cnt; done < <(
+    journalctl -q -k --since -1h -o cat 2>/dev/null | grep -F 'secbox-doh: ' | grep -oE ' SRC=[0-9a-f.:]+' |
+      cut -d= -f2 | sort | uniq -c || true)
+  for ip in "${!BLK[@]}"; do
+    bypass_alert "${DEV[$ip]}" blocked default \
+      "tried to use encrypted DNS ${BLK[$ip]} time(s) in the last hour. SecBox blocked it, so the device falls back to SecBox DNS — but an app or browser on it is set to bypass the filter."
+  done
+  # 2. encrypted DNS that got through (TLS to a provider name, seen by the IPS)
+  if [[ $IPS_MODE != off && -f $EVE ]]; then
+    since=$(date -u -d '-1 hour' '+%Y-%m-%dT%H:%M:%S')
+    while read -r ip sni; do
+      [[ -n ${DEV[$ip]:-} && -z ${SEEN[$ip]:-} ]] || continue
+      is_doh_name "$sni" || continue
+      SEEN[$ip]=1
+      bypass_alert "${DEV[$ip]}" leaked high \
+        "connected to encrypted DNS ($sni) and it was NOT blocked: its lookups are skipping SecBox's filter. Run: sudo secbox doh-refresh  (then check: sudo secbox selftest)"
+    done < <({ tail -n 200000 "$EVE" || true; } | jq -Rr --arg s "$since" 'fromjson? | select(.event_type=="tls" and .timestamp >= $s and (.tls.sni // "") != "")
+               | "\(.src_ip) \(.tls.sni | ascii_downcase)"' 2>/dev/null | sort -u || true)
+  fi
+  # 3. traffic without lookups
+  [[ $DNS_LOGGING == yes ]] || return 0
+  while read -r cnt ip; do LOOK[$ip]=$cnt; done < <(
+    journalctl -q -u unbound --since -1h -o cat 2>/dev/null |
+      grep -oE 'info: ([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9a-f]*:[0-9a-f:]+) ' | awk '{print $2}' | sort | uniq -c || true)
+  now=$(date +%s)
+  for ip in "${!DEV[@]}"; do
+    [[ $ip == *:* ]] && continue                       # one check per device (IPv4 key)
+    name=${DEV[$ip]}; last=$(tail -n 1 "$TRAFFIC_DIR/$name.csv" 2>/dev/null) || continue
+    IFS=, read -r ts up down <<<"$last"
+    [[ -n $ts ]] && (( now - ts < 7200 )) || continue  # needs a fresh hourly sample
+    mb=$(( (up + down) / MB ))
+    cnt=$(( ${LOOK[$ip]:-0} + ${LOOK[$(dev_ip6 "$name")]:-0} ))
+    if (( mb >= DNS_BYPASS_MB && cnt < DNS_BYPASS_MIN_LOOKUPS )); then
+      bypass_alert "$name" nolookups high \
+        "moved ${mb} MB in the last hour but only $cnt DNS lookup(s) reached SecBox. It is probably resolving names somewhere else, outside SecBox's filter."
+    fi
+  done
+  return 0
 }
 
 # DNS tunnelling: malware/exfiltration tools hide data in long random sub-domain lookups
@@ -1853,7 +2103,13 @@ t_backup()  { [[ -n $(find "$BACKUP_DIR" -name '*.gpg' -mtime -2 | head -1) ]]; 
 t_perms()   { [[ $(stat -c %a "$WG_DIR/server.key") == 600 && $(stat -c %a "$ENV_FILE") == 600 ]]; }
 t_canary()  { dig +time=3 +tries=1 @127.0.0.1 use-application-dns.net A | has 'status: NXDOMAIN'; }
 t_ips()     { systemctl is-active --quiet secbox-ips && nft list chain inet secbox ips_inline | has queue; }
-t_doh()     { nft list chain inet secbox forward | has '@doh4'; }
+t_doh()     { # the rule exists AND a real browser DoH address is in the set AND its name is refused
+  nft list chain inet secbox forward | has '@doh4' || return 1
+  local ip; ip=$(head -n 1 "$DOH_DIR/learned4" 2>/dev/null); [[ -n $ip ]] || return 1
+  nft get element inet secbox doh4 "{ $ip }" >/dev/null 2>&1 || return 1
+  dig +time=3 +tries=1 @127.0.0.1 cloudflare-dns.com A | has 'status: NXDOMAIN'
+}
+t_dohfresh() { [[ -n $(find "$DOH_DIR/last-refresh" -mtime -3 2>/dev/null) ]]; }
 t_quar()    { nft list set inet secbox quarantine4 >/dev/null; }
 t_dnslog()  { journalctl -q -u unbound --since -2h -o cat | has 'info: 1'; }
 t_flowg()   { systemctl is-active --quiet secbox-flowguard.timer; }
@@ -1896,7 +2152,8 @@ cmd_selftest() {
     st_check "privacy blocklist size matches level ($PRIVACY_LEVEL)" t_listsz
     st_check "browser/iCloud DNS bypass disabled (canary domains)" t_canary
     echo "Data-leak protection"
-    [[ $DOH_BLOCK == yes ]] && st_check "encrypted-DNS (DoH/DoT) bypass blocked" t_doh
+    [[ $DOH_BLOCK == yes ]] && st_check "encrypted-DNS (DoH/DoT) bypass blocked (names refused, provider addresses in firewall)" t_doh
+    [[ $DOH_BLOCK == yes ]] && st_check "encrypted-DNS provider addresses refreshed in last 3 days" t_dohfresh
     st_check "device quarantine ready" t_quar
     st_check "hourly upload monitor scheduled" t_flowg
     [[ $DNS_LOGGING == yes ]] && st_check "per-device DNS activity being recorded" t_dnslog
@@ -2075,6 +2332,7 @@ main() {
     ssh-vpn-only)     cmd_ssh_vpn_only "$@" ;;
     isolation)        cmd_isolation "$@" ;;
     blocklist-update) cmd_blocklist_update "$@" ;;
+    doh-refresh)      cmd_doh_refresh "$@" ;;
     allow)            cmd_allow "$@" ;;
     block)            cmd_block "$@" ;;
     health)           cmd_health "$@" ;;
@@ -3626,6 +3884,10 @@ systemctl enable nftables >/dev/null 2>&1
 step "Setting up private DNS with malware/ad/tracker blocking"
 install -d /etc/unbound/unbound.conf.d
 [[ -f /etc/unbound/secbox-blocklist.conf ]] || echo "server:" >/etc/unbound/secbox-blocklist.conf
+# Encrypted-DNS provider names (cloudflare-dns.com, dns.google, ...): filled in by
+# 'secbox doh-refresh' below; refused so browsers fall back to SecBox DNS.
+[[ -f /etc/unbound/secbox-doh.conf ]] || echo "server:" >/etc/unbound/secbox-doh.conf
+chmod 644 /etc/unbound/secbox-doh.conf
 cat >/etc/unbound/secbox-policy.conf <<'EOF'
 # SecBox policy: tell browsers/OSes not to bypass this resolver
 server:
@@ -3706,6 +3968,7 @@ forward-zone:
 
 include: "/etc/unbound/secbox-blocklist.conf"
 include: "/etc/unbound/secbox-policy.conf"
+include: "/etc/unbound/secbox-doh.conf"
 EOF
 install -d /etc/systemd/system/unbound.service.d
 printf '[Unit]\nAfter=wg-quick@wg0.service\nWants=wg-quick@wg0.service\n[Service]\nRestart=on-failure\nRestartSec=5\n' \
@@ -3731,6 +3994,7 @@ if [[ -z $(dig +short +time=5 +tries=2 @127.0.0.1 archive.ubuntu.com A || true) 
 fi
 /usr/local/sbin/secbox set DNS_LOGGING "$DNS_LOGGING" >/dev/null || echo "WARNING: could not apply DNS logging setting"
 /usr/local/sbin/secbox blocklist-update || echo "Blocklist download failed for now; it retries weekly (run: sudo secbox blocklist-update)"
+/usr/local/sbin/secbox doh-refresh --quiet || echo "Encrypted-DNS provider lookup failed for now; it retries daily (run: sudo secbox doh-refresh)"
 
 # ----------------------------------------------------------------------------- 8. SSH hardening
 step "Hardening SSH (keys only, modern crypto, no root)"
@@ -3900,6 +4164,25 @@ Unattended-Upgrade::Automatic-Reboot-Time "${REBOOT_TIME}";
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
 EOF
+# Patch twice a day. Ubuntu's defaults refresh the package lists at a random time up to
+# 12h late and install once a day, so a fix published just after the install run could
+# wait ~36h (Essential Eight: 48h for exploited vulnerabilities). Refresh lists an hour
+# before each of two install runs: worst case ~13h.
+install -d /etc/systemd/system/apt-daily.timer.d /etc/systemd/system/apt-daily-upgrade.timer.d
+cat >/etc/systemd/system/apt-daily.timer.d/secbox.conf <<'EOF'
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 5,17:00
+RandomizedDelaySec=30m
+EOF
+cat >/etc/systemd/system/apt-daily-upgrade.timer.d/secbox.conf <<'EOF'
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 6,18:00
+RandomizedDelaySec=30m
+EOF
+systemctl daemon-reload
+systemctl restart apt-daily.timer apt-daily-upgrade.timer
 
 # ----------------------------------------------------------------------------- 11b. intrusion prevention
 step "Intrusion prevention (Suricata inline IPS): $IPS_MODE"
