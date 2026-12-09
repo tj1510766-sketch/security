@@ -1504,6 +1504,11 @@ cmd_daily() {
     "$VULN" feeds >/dev/null 2>&1 || true
     local due; due=$("$VULN" scan --pending-only 2>/dev/null | cut -f2 | head -8 || true)
     [[ -n $due ]] && { report+="SECURITY UPDATES OVERDUE / DUE SOON:"$'\n'"$due"$'\n'; prio=high; }
+    if [[ -n $due && ${VULN_AUTOFIX:-off} == safe ]]; then   # don't wait for the weekly run
+      cmd_vulnscan run --notify --quiet >/dev/null 2>&1 || true
+      due=$("$VULN" scan --pending-only 2>/dev/null | cut -f2 | head -8 || true)
+      report+="Auto-fix ran: $([[ -n $due ]] && echo "still due:"$'\n'"$due" || echo "all due updates installed")"$'\n'
+    fi
     report+="Vulnerabilities (last weekly scan): $("$VULN" report --summary 2>/dev/null || echo 'no scan yet')"
     report+=$'\n'
   fi
@@ -1578,6 +1583,7 @@ cmd_status() {
   printf '  %-28s %s\n' "Intrusion prevention:" "$IPS_MODE"
   printf '  %-28s %s\n' "Encrypted-DNS bypass block:" "$DOH_BLOCK$([[ $DOH_BLOCK == yes ]] && echo " ($(cat "$DOH_DIR/learned4" "$DOH_DIR/learned6" 2>/dev/null | wc -l) provider addresses learned, refreshed $(cat "$DOH_DIR/last-refresh" 2>/dev/null || echo never))")"
   printf '  %-28s %s\n' "Vulnerabilities:" "$([[ -x $VULN ]] && "$VULN" report --summary 2>/dev/null || echo 'no scan yet: sudo secbox vulnscan run')"
+  printf '  %-28s %s\n' "Vulnerability auto-fix:" "$(vuln_autofix_state)"
   printf '  %-28s %s\n' "Email reports:" "$(email_ready && echo "on -> $RESEND_TO" || echo off)"
   printf '  %-28s %s\n' "DNS bypass alerts (7 days):" "$(b=$(dns_bypass_recent 168 || true); echo "${b:-none}")"
   printf '  %-28s %s\n' "Upload alert threshold:" "${UPLOAD_ALERT_MB} MB/hour (auto-quarantine: $AUTO_QUARANTINE)"
@@ -1638,7 +1644,7 @@ DATA FLOW & LEAK PREVENTION
   release <device>        Restore a quarantined device
   privacy [standard|strict|max]   Tracker/telemetry blocking level
   ips [status|alerts|update|ips|ids|off]   Intrusion prevention (Suricata)
-  set <KEY> <value>       UPLOAD_ALERT_MB, AUTO_QUARANTINE, DOH_BLOCK, DNS_LOGGING, SMTP_BLOCK, MODULE_LOCK
+  set <KEY> <value>       UPLOAD_ALERT_MB, AUTO_QUARANTINE, DOH_BLOCK, DNS_LOGGING, SMTP_BLOCK, MODULE_LOCK, VULN_AUTOFIX, RESEND_TO, RESEND_FROM
 
 SELF-PROTECTION
   tamper-check            Check for tampering (keys, cron, startup, SUID, root accounts, VPN peers)
@@ -1647,7 +1653,7 @@ SELF-PROTECTION
 
 ESSENTIAL EIGHT (ACSC)
   e8                      Essential Eight compliance report for this gateway
-  vulnscan [run|report [--export]|fix <id>|--severity S|--all-safe [--dry-run]|confirm|history|keys]
+  vulnscan [run|report [--export]|fix <id>|--severity S|--all-safe [--dry-run]|confirm|history|keys|autofix on|off|status]
                           Vulnerability finder for THIS server (CVEs, updates, kernel, SSH, accounts, files)
   email status|key|test   Email reports through Resend (set RESEND_TO first)
   e8-assess ...           Business Essential Eight assessment (easiest: sudo secbox panel)
@@ -2071,13 +2077,15 @@ cmd_set() {
     CT_LIMIT_PER_DEVICE) [[ $v =~ ^[0-9]+$ && $v -ge 256 && $v -le 65536 ]] || die "CT_LIMIT_PER_DEVICE must be a number from 256 to 65536" ;;
     AUTO_QUARANTINE|DOH_BLOCK|DNS_LOGGING|MODULE_LOCK|SMTP_BLOCK) [[ $v == yes || $v == no ]] || die "$k must be yes or no" ;;
     RESEND_TO) [[ $v =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(,[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}){0,4}$ ]] || die "RESEND_TO must be 1-5 email addresses, comma-separated" ;;
+    VULN_AUTOFIX) [[ $v == safe || $v == off ]] || die "VULN_AUTOFIX must be safe or off (risky fixes are never automatic)" ;;
     RESEND_FROM) [[ $v =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "RESEND_FROM must be one email address on a domain verified in Resend" ;;
-    *) die "settable: UPLOAD_ALERT_MB <n> | CT_LIMIT_PER_DEVICE <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no) | RESEND_TO <emails> | RESEND_FROM <email>" ;;
+    *) die "settable: UPLOAD_ALERT_MB <n> | CT_LIMIT_PER_DEVICE <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no) | RESEND_TO <emails> | RESEND_FROM <email> | VULN_AUTOFIX safe|off" ;;
   esac
   set_env "$k" "$v"; load_env
   case $k in
     DOH_BLOCK|SMTP_BLOCK|CT_LIMIT_PER_DEVICE) cmd_firewall --quiet ;;
     DNS_LOGGING) apply_dns_logging ;;
+    VULN_AUTOFIX) rm -f "$VULN_AUTOFIX_PAUSED"; vuln_log "automatic fixing set to $v" ;;
     MODULE_LOCK) [[ $v == yes ]] && echo "Takes effect at the next reboot (kernel module loading is then locked until the following reboot)."
                  [[ $v == no && $(sysctl -n kernel.modules_disabled) == 1 ]] && echo "Module loading stays locked until the next reboot." ;;
   esac
@@ -2140,6 +2148,7 @@ t_doh()     { # the rule exists AND a real browser DoH address is in the set AND
 t_vuln()    { [[ -x $VULN && -n $(find "$VULN_DIR/history" -name '*.json' -mtime -8 2>/dev/null | head -1) ]]; }
 t_vfeeds()  { [[ -n $(find "$VULN_DIR/feeds/cve.oval.xml.bz2" -mtime -3 2>/dev/null) && -n $(find "$VULN_DIR/feeds/kev.json" -mtime -3 2>/dev/null) ]]; }
 t_sshaudit(){ command -v ssh-audit >/dev/null; }
+t_autofix() { [[ ${VULN_AUTOFIX:-off} != safe || ! -f $VULN_AUTOFIX_PAUSED ]]; }   # paused = a fix failed QA
 t_dohfresh() { [[ -n $(find "$DOH_DIR/last-refresh" -mtime -3 2>/dev/null) ]]; }
 t_quar()    { nft list set inet secbox quarantine4 >/dev/null; }
 t_dnslog()  { journalctl -q -u unbound --since -2h -o cat | has 'info: 1'; }
@@ -2206,6 +2215,7 @@ cmd_selftest() {
     st_check "vulnerability scan ran in the last 8 days (weekly)" t_vuln
     st_check "vulnerability data (Ubuntu OVAL, CISA KEV) under 3 days old" t_vfeeds
     st_check "ssh-audit installed (SSH encryption check)" t_sshaudit
+    st_check "vulnerability auto-fix not paused by a failed fix" t_autofix
     echo "Access & integrity"
     st_check "SSH: keys only, no root login, config valid" t_ssh
     st_check "fail2ban guarding SSH" t_f2b
@@ -2247,6 +2257,7 @@ cmd_selftest() {
 VULN="${SECBOX_VULNSCAN:-/usr/local/sbin/secbox-vulnscan}"
 VULN_DIR="$STATE_DIR/vulnscan"
 VULN_FIX_DIR="$VULN_DIR/fixes"
+VULN_AUTOFIX_PAUSED="$VULN_DIR/autofix-paused"     # set when an automatic fix failed QA
 VULN_TEST_BREAK="$VULN_DIR/test-break-after-fix"    # created only by tests/: forces "QA failed"
 RESEND_KEY="$ETC_DIR/resend.key"
 APPROVED_KEYS="$ETC_DIR/approved-keys.txt"
@@ -2575,6 +2586,31 @@ vuln_export() { # -> prints the two file paths
   echo "$base.html"; echo "$base.txt"
 }
 
+vuln_autofix_state() {
+  if [[ ${VULN_AUTOFIX:-off} != safe ]]; then echo "off (turn on: sudo secbox vulnscan autofix on)"
+  elif [[ -f $VULN_AUTOFIX_PAUSED ]]; then echo "PAUSED: $(head -1 "$VULN_AUTOFIX_PAUSED") — resume: sudo secbox vulnscan autofix on"
+  else echo "on: safe fixes after each weekly scan (risky ones still wait for you)"; fi
+}
+
+vuln_autofix() { # unattended: SAFE fixes only, full QA; a failure pauses auto-fixing
+  [[ ${VULN_AUTOFIX:-off} == safe ]] || return 0
+  if [[ -f $VULN_AUTOFIX_PAUSED ]]; then vuln_log "automatic fixing skipped: paused"; return 0; fi
+  local out rc=0
+  # --all-safe never includes risky fixes (access, firewall, accounts, network, reboot);
+  # --yes only answers the one bulk question, which risky fixes never use
+  out=$(vuln_fix --all-safe --yes </dev/null 2>&1) || rc=$?
+  has -x 'Nothing to fix automatically.' <<<"$out" && return 0
+  if (( rc )); then
+    echo "$(date -u '+%F %H:%M UTC'): an automatic fix failed its checks and was rolled back" >"$VULN_AUTOFIX_PAUSED"
+    chmod 600 "$VULN_AUTOFIX_PAUSED"
+    vuln_log "automatic fixing PAUSED after a failed fix"
+    notify "SecBox $(host): vulnerability auto-fix paused" high "pause_button" \
+      "An automatic fix broke a check and was rolled back, so auto-fix is paused until you look."$'\n'"See: sudo secbox vulnscan report; resume: sudo secbox vulnscan autofix on"
+  fi
+  "$VULN" scan >/dev/null 2>&1 || true   # report shows the result of the fixes
+  return $rc
+}
+
 cmd_vulnscan() {
   need_root vulnscan; load_env
   [[ -x $VULN ]] || die "secbox-vulnscan is not installed"
@@ -2589,10 +2625,18 @@ cmd_vulnscan() {
       (( quiet )) || info "Scanning this server (read-only)..."
       "$VULN" scan >/dev/null || die "scan failed"
       if (( notify_new )); then
-        local new files; new=$("$VULN" report --new)
+        local new files open nnew sum fixed_line=""
+        new=$("$VULN" report --new); nnew=$(grep -c . <<<"$new" || true)
+        if [[ ${VULN_AUTOFIX:-off} == safe ]]; then
+          ( with_lock; vuln_autofix ) || true
+          open=$("$VULN" list | cut -f1)   # don't alert about what auto-fix just repaired
+          fixed_line=$("$VULN" report --summary | sed -n 's/.*; [0-9]* new, \([1-9][0-9]*\) fixed).*/, \1 auto-fixed/p')
+          new=$(awk -F'\t' 'NR==FNR {o[$1]=1; next} ($2 in o)' <(printf '%s\n' "$open") <(printf '%s\n' "$new"))
+        fi
         [[ -n $new ]] && notify "SecBox $(host): new vulnerabilities" high "rotating_light,mag" \
           "$(cut -f1,3 <<<"$new" | head -10 | sed 's/\t/: /')"$'\n'"Details: sudo secbox vulnscan report"
-        files=$(vuln_export) && email_report "SecBox $(host): weekly vulnerability scan — $("$VULN" report --summary)" \
+        sum=$("$VULN" report --summary | sed 's/ (scan.*//')
+        files=$(vuln_export) && email_report "SecBox $(host): vulnerability scan — $sum ($nnew new Critical/High$fixed_line)" \
           "$(cat "$(sed -n 2p <<<"$files")")" "$(head -1 <<<"$files")" $files || true
       fi
       (( quiet )) && return 0
@@ -2615,7 +2659,18 @@ cmd_vulnscan() {
     history) (( $# == 0 )) || die "usage: secbox vulnscan history"; "$VULN" history ;;
     list)    (( $# == 0 )) || die "usage: secbox vulnscan list"; "$VULN" list ;;
     keys)    vuln_keys "$@" ;;
-    *) die "usage: secbox vulnscan run|report [--export]|fix ...|confirm|history|list|keys" ;;
+    autofix)
+      case ${1:-status} in
+        on)  (( $# == 1 )) || die "usage: secbox vulnscan autofix on|off|status"; cmd_set VULN_AUTOFIX safe >/dev/null
+             echo "Vulnerability auto-fix is ON: after each weekly scan (and when a security update is near its deadline),"
+             echo "SAFE fixes are applied with the full QA flow (backup, self-test before/after, rollback on failure)."
+             echo "Risky fixes (SSH, firewall, accounts, network, reboot) are never automatic: they wait for: sudo secbox vulnscan fix <id>"
+             echo "Right now:"; vuln_fix --all-safe --dry-run 2>&1 | sed 's/^/  /' ;;
+        off) (( $# == 1 )) || die "usage: secbox vulnscan autofix on|off|status"; cmd_set VULN_AUTOFIX off >/dev/null; echo "Vulnerability auto-fix is OFF." ;;
+        status) (( $# <= 1 )) || die "usage: secbox vulnscan autofix on|off|status"; echo "Auto-fix: $(vuln_autofix_state)" ;;
+        *) die "usage: secbox vulnscan autofix on|off|status" ;;
+      esac ;;
+    *) die "usage: secbox vulnscan run|report [--export]|fix ...|confirm|history|list|keys|autofix" ;;
   esac
 }
 
@@ -3451,13 +3506,14 @@ menu_monitor() {
 }
 
 menu_vulnscan() {
-  local c id items=() sid sev kind title
+  local c id items=() sid sev kind title st
   while true; do
     c=$(menu "Vulnerability scan — checks THIS server only (never other devices). Scans change nothing; fixes always ask first." \
       run     "Run a scan now (updates Ubuntu/CISA vulnerability data first)" \
       report  "View the last report (most severe first)" \
       fixone  "Fix one finding (shows the change, asks, tests before/after)" \
       fixsafe "Fix all SAFE findings (one confirmation; risky ones are never included)" \
+      autofix "Automatic fixing: $("$SB" vulnscan autofix status 2>/dev/null | sed 's/^Auto-fix: //' | cut -c1-60)" \
       history "History: new / fixed / still open per scan" \
       export  "Export printable report (HTML + text) to my home folder (emailed too, if set up)" \
       back    "<- Back") || return
@@ -3467,6 +3523,16 @@ menu_vulnscan() {
       history) show_cmd "Vulnerability scan history" "$SB" vulnscan history ;;
       export)  show_cmd "Export vulnerability report" "$SB" vulnscan report --export ;;
       fixsafe) run_term "$SB" vulnscan fix --all-safe ;;
+      autofix)
+        st=$("$SB" vulnscan autofix status 2>/dev/null)
+        case $st in
+          *PAUSED*) ask_no "Auto-fix is PAUSED because an automatic fix failed its checks and was rolled back.\n\nOnly resume after reading the report. Resume automatic SAFE fixes now?" \
+                      && show_cmd "Vulnerability auto-fix" "$SB" vulnscan autofix on ;;
+          *": on"*) ask "Turn OFF automatic fixing?\n\nScans and alerts continue; you fix findings yourself." \
+                      && show_cmd "Vulnerability auto-fix" "$SB" vulnscan autofix off ;;
+          *) ask "Turn ON automatic fixing?\n\nAfter each weekly scan (and when a security update is near its deadline) SecBox applies SAFE fixes only, with a backup, self-test before and after, and automatic rollback.\n\nRisky fixes (SSH, firewall, accounts, network, reboot) always wait for you." \
+               && show_cmd "Vulnerability auto-fix" "$SB" vulnscan autofix on ;;
+        esac ;;
       fixone)
         items=()
         while IFS=$'\t' read -r sid sev kind title; do

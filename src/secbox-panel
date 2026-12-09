@@ -640,13 +640,14 @@ menu_monitor() {
 }
 
 menu_vulnscan() {
-  local c id items=() sid sev kind title
+  local c id items=() sid sev kind title st
   while true; do
     c=$(menu "Vulnerability scan — checks THIS server only (never other devices). Scans change nothing; fixes always ask first." \
       run     "Run a scan now (updates Ubuntu/CISA vulnerability data first)" \
       report  "View the last report (most severe first)" \
       fixone  "Fix one finding (shows the change, asks, tests before/after)" \
       fixsafe "Fix all SAFE findings (one confirmation; risky ones are never included)" \
+      autofix "Automatic fixing: $("$SB" vulnscan autofix status 2>/dev/null | sed 's/^Auto-fix: //' | cut -c1-60)" \
       history "History: new / fixed / still open per scan" \
       export  "Export printable report (HTML + text) to my home folder (emailed too, if set up)" \
       back    "<- Back") || return
@@ -656,6 +657,16 @@ menu_vulnscan() {
       history) show_cmd "Vulnerability scan history" "$SB" vulnscan history ;;
       export)  show_cmd "Export vulnerability report" "$SB" vulnscan report --export ;;
       fixsafe) run_term "$SB" vulnscan fix --all-safe ;;
+      autofix)
+        st=$("$SB" vulnscan autofix status 2>/dev/null)
+        case $st in
+          *PAUSED*) ask_no "Auto-fix is PAUSED because an automatic fix failed its checks and was rolled back.\n\nOnly resume after reading the report. Resume automatic SAFE fixes now?" \
+                      && show_cmd "Vulnerability auto-fix" "$SB" vulnscan autofix on ;;
+          *": on"*) ask "Turn OFF automatic fixing?\n\nScans and alerts continue; you fix findings yourself." \
+                      && show_cmd "Vulnerability auto-fix" "$SB" vulnscan autofix off ;;
+          *) ask "Turn ON automatic fixing?\n\nAfter each weekly scan (and when a security update is near its deadline) SecBox applies SAFE fixes only, with a backup, self-test before and after, and automatic rollback.\n\nRisky fixes (SSH, firewall, accounts, network, reboot) always wait for you." \
+               && show_cmd "Vulnerability auto-fix" "$SB" vulnscan autofix on ;;
+        esac ;;
       fixone)
         items=()
         while IFS=$'\t' read -r sid sev kind title; do

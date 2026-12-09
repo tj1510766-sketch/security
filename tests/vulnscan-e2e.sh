@@ -22,11 +22,14 @@ SYS_KEY=kernel.dmesg_restrict; SYS_ORIG=$(sysctl -n $SYS_KEY)
 LPORT=47123; LPID=""; MPID=""
 PWNED=$T/pwned
 ENVBAK=$(mktemp /root/.sbx-env.XXXX); cp -p /etc/secbox/secbox.env "$ENVBAK"
+sed -i 's/^NTFY_TOPIC=.*/NTFY_TOPIC=""/' /etc/secbox/secbox.env   # alerts go to the log only (restored on exit)
+SSHDIR_MODE=$(stat -c %a /root/.ssh 2>/dev/null || true)
 
 cleanup() {
   [[ -n $LPID ]] && kill "$LPID" 2>/dev/null
   [[ -n $MPID ]] && kill "$MPID" 2>/dev/null
-  rm -f "$VDIR/test-break-after-fix"
+  rm -f "$VDIR/test-break-after-fix" "$VDIR/autofix-paused"
+  [[ -n $SSHDIR_MODE ]] && chmod "$SSHDIR_MODE" /root/.ssh
   sysctl -q -w "$SYS_KEY=$SYS_ORIG"
   dpkg -s secbox-vulntest >/dev/null 2>&1 && dpkg --purge secbox-vulntest >/dev/null 2>&1
   rm -f "$SRC" /var/lib/apt/lists/_opt_sbx-vulntest_repo_*
@@ -253,6 +256,48 @@ n=$(wc -l <"$MLOG"); secbox email test >/dev/null 2>&1
 t "refuses a non-Resend API address" sh -c "journalctl -t secbox --since -1min -o cat | grep -q 'email: refused RESEND_API address'"
 [[ ${RMKEY:-0} == 1 ]] && rm -f /etc/secbox/resend.key
 for f in /home/"$ADMIN_USER"/secbox-vulnscan-*; do grep -q 'secbox-vulntest\|sbx-vulntest' "$f" 2>/dev/null && rm -f "$f"; done
+
+echo "== V11. Automatic fixing (VULN_AUTOFIX=safe): safe fixes only, unattended"
+sed -i '/^RESEND_API=/d' /etc/secbox/secbox.env; echo "RESEND_API=\"http://127.0.0.1:$MP/emails\"" >>/etc/secbox/secbox.env
+t  "auto-fix can be turned on"             secbox vulnscan autofix on
+t  "status shows auto-fix on"              sh -c "secbox vulnscan autofix status | grep -q 'Auto-fix: on'"
+tn "rejects an unsafe auto-fix mode"       secbox set VULN_AUTOFIX all
+tn "rejects unknown autofix option"        secbox vulnscan autofix maybe
+echo "test" >"$T/ww2.txt"; chmod 666 "$T/ww2.txt"; sysctl -q -w "$SYS_KEY=0"
+chmod 750 /root/.ssh                       # weak perms on an SSH path: a RISKY fix, must be left for the admin
+python3 -I -c "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('0.0.0.0', $LPORT)); s.listen(1); time.sleep(3600)" &
+LPID=$!; sleep 1
+since=$(date '+%F %T')
+secbox vulnscan run --notify --quiet; sleep 1     # exactly what the weekly job runs
+[[ $(( 8#$(stat -c %a "$T/ww2.txt") & 8#002 )) == 0 ]] && ok "auto-fix repaired a world-writable file unattended" || bad "auto ww" "$(stat -c %a "$T/ww2.txt")"
+[[ $(sysctl -n $SYS_KEY) != 0 ]] && ok "auto-fix restored the kernel setting" || bad "auto sysctl"
+[[ $(stat -c %a /root/.ssh) == 750 ]] && ok "risky fix (SSH folder permissions) NOT applied automatically" || bad "risky fix applied automatically!" "$(stat -c %a /root/.ssh)"
+has -E '^PERM-/root/\.ssh'$'\t' <<<"$(secbox vulnscan list)" && ok "risky finding stays open for the admin" || bad "risky finding open"
+ss -Htln | grep -q ":$LPORT " && ok "report-only finding (listener) untouched" || bad "listener touched"
+lg=$(journalctl -t secbox --since "$since" -o cat)
+has -F 'vulnscan fixes applied' <<<"$lg" && ok "auto-fix alert sent (QA passed, list of changes)" || bad "fix alert"
+has -F "new vulnerabilities" <<<"$lg" && has -F "Weak permissions on /root/.ssh" <<<"$lg" && ok "new-findings alert names what is still open" || bad "new-findings alert" "$(grep 'new vuln' <<<"$lg")"
+has -F "$T/ww2.txt" <<<"$(grep -A12 'new vulnerabilities' <<<"$lg" | grep -v '^email sent')" && bad "alerted about an already auto-fixed finding" || ok "no alert for findings auto-fix already repaired"
+has -E 'email sent: .*vulnerability scan — .*new Critical/High, [0-9]+ auto-fixed' <<<"$lg" && ok "email subject says how many were auto-fixed" || bad "email subject" "$(grep 'email sent' <<<"$lg")"
+t  "status line shows auto-fix" sh -c "secbox status | grep -q 'Vulnerability auto-fix: *on'"
+chmod 700 /root/.ssh
+
+echo "   - a failed automatic fix rolls back and pauses auto-fix"
+chmod 666 "$T/ww2.txt"; install -m 600 /dev/null "$VDIR/test-break-after-fix"
+since=$(date '+%F %T'); secbox vulnscan run --notify --quiet; rm -f "$VDIR/test-break-after-fix"
+[[ $(stat -c %a "$T/ww2.txt") == 666 ]] && ok "failed auto-fix rolled back" || bad "auto rollback" "$(stat -c %a "$T/ww2.txt")"
+[[ -f $VDIR/autofix-paused ]] && ok "auto-fix paused itself" || bad "paused marker"
+has -F 'vulnerability auto-fix paused' <<<"$(journalctl -t secbox --since "$since" -o cat)" && ok "paused alert sent" || bad "paused alert"
+t  "status shows PAUSED" sh -c "secbox vulnscan autofix status | grep -q PAUSED"
+tn "self-test flags the paused auto-fix" secbox selftest --quiet
+secbox vulnscan run --notify --quiet
+[[ $(stat -c %a "$T/ww2.txt") == 666 ]] && ok "while paused, nothing is fixed automatically" || bad "fixed while paused"
+t  "admin can resume"                    secbox vulnscan autofix on
+[[ ! -f $VDIR/autofix-paused ]] && ok "resume clears the pause" || bad "resume"
+t  "auto-fix can be turned off"          secbox vulnscan autofix off
+secbox vulnscan run --notify --quiet
+[[ $(stat -c %a "$T/ww2.txt") == 666 ]] && ok "when off, scans never change anything" || bad "fixed while off"
+kill "$LPID" 2>/dev/null; LPID=""
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

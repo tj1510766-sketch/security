@@ -48,6 +48,17 @@ grep -qE 'Nothing to fix automatically|Apply the safe change' "$LOG" && ok "fix 
 : >"$LOG"; Q=(run back); qsave; menu_vulnscan
 grep -q 'Result: ' "$LOG" && ok "run scan works from the panel" || bad "run scan" "$(tail -3 "$LOG")"
 
+was=$("$SB" vulnscan autofix status)
+"$SB" vulnscan autofix off >/dev/null
+: >"$LOG"; Q=(autofix yes back); qsave; menu_vulnscan
+"$SB" vulnscan autofix status | grep -q 'Auto-fix: on' && ok "panel turns auto-fix on (after explaining safe-only)" || bad "panel autofix on"
+grep -q -- '--yesno' "$LOG" && ok "panel asks before turning auto-fix on" || bad "autofix ask"
+: >"$LOG"; Q=(autofix CANCEL back); qsave; menu_vulnscan
+"$SB" vulnscan autofix status | grep -q 'Auto-fix: on' && ok "answering No leaves auto-fix as it was" || bad "autofix no"
+: >"$LOG"; Q=(autofix yes back); qsave; menu_vulnscan
+"$SB" vulnscan autofix status | grep -q 'Auto-fix: off' && ok "panel turns auto-fix off" || bad "panel autofix off"
+case $was in *": on"*|*PAUSED*) "$SB" vulnscan autofix on >/dev/null ;; esac   # put back as found
+
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
 (( FAIL == 0 ))
