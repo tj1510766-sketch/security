@@ -36,4 +36,8 @@ rc=0
 bash ./secbox-e2e.sh || rc=1
 echo
 bash ./panel-e8-test.sh || rc=1
+echo
+bash ./vulnscan-e2e.sh || rc=1
+echo
+bash ./panel-vulnscan-test.sh || rc=1
 exit $rc

@@ -106,7 +106,8 @@ apt-get "${APT_OPTS[@]}" install --no-install-recommends \
   wireguard wireguard-tools qrencode nftables unbound dns-root-data bind9-dnsutils \
   fail2ban python3-systemd aide aide-common auditd apparmor apparmor-utils chrony \
   unattended-upgrades needrestart lynis curl ca-certificates gnupg openssl \
-  libpam-tmpdir apt-show-versions whiptail jq conntrack debsums libpam-google-authenticator distro-info
+  libpam-tmpdir apt-show-versions whiptail jq conntrack debsums libpam-google-authenticator distro-info \
+  ssh-audit python3-apt
 if [[ $IPS_MODE != off ]]; then
   if apt-get "${APT_OPTS[@]}" install --no-install-recommends suricata; then
     command -v suricata-update >/dev/null || apt-get "${APT_OPTS[@]}" install --no-install-recommends suricata-update \
@@ -187,6 +188,10 @@ cat >/usr/local/sbin/secbox-e8 <<'SECBOX_E8_EOF'
 __SECBOX_E8__
 SECBOX_E8_EOF
 chmod 750 /usr/local/sbin/secbox-e8
+cat >/usr/local/sbin/secbox-vulnscan <<'SECBOX_VULNSCAN_EOF'
+__SECBOX_VULNSCAN__
+SECBOX_VULNSCAN_EOF
+chmod 750 /usr/local/sbin/secbox-vulnscan
 install -d -m 700 /var/lib/secbox/devices
 
 [[ -n $NTFY_TOPIC ]] || NTFY_TOPIC="secbox-$(openssl rand -hex 12)"
@@ -952,6 +957,17 @@ OLD_PASS_LINE=""
 chown "$ADMIN_USER:$ADMIN_USER" "$CRED"; chmod 600 "$CRED"
 
 step "Sealing the trusted state (tamper detection baseline)"
+# Vulnerability scan: the keys present at install time are the approved ones; any key
+# added later is flagged until approved (sudo secbox vulnscan keys approve ...).
+if [[ ! -s /etc/secbox/approved-keys.txt ]]; then
+  for f in "$AK" /root/.ssh/authorized_keys; do
+    [[ -s $f ]] || continue
+    while read -r k; do ssh-keygen -l -E sha256 -f - <<<"$k" 2>/dev/null | awk -v d="$(date -u +%F)" '{print $2 "  # approved at install " d}'; done \
+      < <(grep -E '^(ssh-|ecdsa-|sk-)' "$f" || true)
+  done | sort -u >/etc/secbox/approved-keys.txt
+  chmod 644 /etc/secbox/approved-keys.txt
+fi
+/usr/local/sbin/secbox vulnscan run --quiet || echo "First vulnerability scan failed for now; it runs weekly (sudo secbox vulnscan run)"
 /usr/local/sbin/secbox seal || echo "WARNING: could not create the tamper seal (run: sudo secbox seal)"
 
 trap - ERR
