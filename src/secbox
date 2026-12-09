@@ -207,6 +207,9 @@ cmd_remove() {
   local name=${1:-}; valid_name "$name"
   with_lock
   grep -qx "# BEGIN_PEER $name" "$WG_CONF" || die "no device named '$name'"
+  # Lift any quarantine first, so its address isn't left blocked for the next device
+  # that gets it, and a later device with the same name doesn't start out quarantined.
+  grep -qw "$name" <<<"${QUARANTINE//,/ }" && quarantine_set "$name" off
   sed -i "/^# BEGIN_PEER ${name}\$/,/^# END_PEER ${name}\$/d" "$WG_CONF"
   # tidy runs of blank lines
   cat -s "$WG_CONF" >"$WG_CONF.tmp" && cat "$WG_CONF.tmp" >"$WG_CONF" && rm -f "$WG_CONF.tmp"

@@ -608,6 +608,25 @@ Unattended-Upgrade::Automatic-Reboot-Time "${REBOOT_TIME}";
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
 EOF
+# Patch twice a day. Ubuntu's defaults refresh the package lists at a random time up to
+# 12h late and install once a day, so a fix published just after the install run could
+# wait ~36h (Essential Eight: 48h for exploited vulnerabilities). Refresh lists an hour
+# before each of two install runs: worst case ~13h.
+install -d /etc/systemd/system/apt-daily.timer.d /etc/systemd/system/apt-daily-upgrade.timer.d
+cat >/etc/systemd/system/apt-daily.timer.d/secbox.conf <<'EOF'
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 5,17:00
+RandomizedDelaySec=30m
+EOF
+cat >/etc/systemd/system/apt-daily-upgrade.timer.d/secbox.conf <<'EOF'
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 6,18:00
+RandomizedDelaySec=30m
+EOF
+systemctl daemon-reload
+systemctl restart apt-daily.timer apt-daily-upgrade.timer
 
 # ----------------------------------------------------------------------------- 11b. intrusion prevention
 step "Intrusion prevention (Suricata inline IPS): $IPS_MODE"

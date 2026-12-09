@@ -147,6 +147,11 @@ PY
 sleep 2
 out=$(secbox flowguard 2>&1; grep -h "dns tunnel" "/var/lib/secbox/traffic/anomalies.log" 2>/dev/null | tail -3)
 [[ $out == *testa*example.com* ]] && ok "DNS tunnelling from testa detected and alerted" || bad "DNS tunnelling detected" "no alert"
+if [[ $AUTO_QUARANTINE == yes ]]; then
+  t  "auto-quarantine cut testa off"                                grep -qE '^QUARANTINE=.*\btesta\b' /etc/secbox/secbox.env
+  tn "auto-quarantined testa has no internet"                       https_ok "$A" https://github.com
+  secbox release testa >/dev/null 2>&1
+fi
 harness_rule
 
 echo "== B1. Outside attacker: SSH brute force from the internet"

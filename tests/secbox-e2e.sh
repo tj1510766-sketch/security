@@ -4,6 +4,9 @@ set -uo pipefail
 . /etc/secbox/secbox.env
 PASS=0; FAIL=0; FAILED=()
 A="ip netns exec sbx-testa"; B="ip netns exec sbx-testb"
+# Test devices get the next free addresses, so look them up (real devices may hold .2/.3).
+dev_ip() { grep -m1 '^Address' "/etc/secbox/clients/$1.conf" | grep -oE '[0-9]+(\.[0-9]+){3}'; }
+IPA=$(dev_ip testa); IPB=$(dev_ip testb)
 ok()   { PASS=$((PASS+1)); printf '  [PASS] %s\n' "$1"; }
 bad()  { FAIL=$((FAIL+1)); FAILED+=("$1"); printf '  [FAIL] %s   (%s)\n' "$1" "${2:-}"; }
 t()    { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name" "expected success"; fi; }
@@ -62,8 +65,8 @@ tn "DNS-over-HTTPS to https://1.1.1.1 blocked"         https_ok "$A" "https://1.
 tn "DNS-over-HTTPS to https://8.8.8.8 blocked"         https_ok "$A" "https://8.8.8.8/resolve?name=x.com"
 
 echo "== 4. Isolation and cloud-internal protection"
-tn "testa cannot reach testb (device isolation)"       $A ping -c2 -W1 "${WG_NET4_PREFIX}.3"
-tn "testb cannot reach testa (device isolation)"       $B ping -c2 -W1 "${WG_NET4_PREFIX}.2"
+tn "testa cannot reach testb (device isolation)"       $A ping -c2 -W1 "$IPB"
+tn "testb cannot reach testa (device isolation)"       $B ping -c2 -W1 "$IPA"
 tn "Vultr metadata service unreachable from VPN"       $A curl -s --max-time 4 http://169.254.169.254/v1.json
 tn "private networks unreachable from VPN (10.0.0.1)"  $A timeout 4 bash -c 'echo > /dev/tcp/10.0.0.1/80'
 t  "admin SSH reachable over the VPN (10.66.66.1:22)"  $A timeout 5 bash -c 'exec 3<>/dev/tcp/10.66.66.1/22; head -c4 <&3 | grep -q SSH'
@@ -98,10 +101,10 @@ new=$(tail -n +"$((before+1))" /var/log/suricata/eve.json 2>/dev/null | jq -c 's
 [[ $new == *"[2100498,"* ]] && ok "IPS detected attack-response signature (sid 2100498)" || bad "IPS detected sid 2100498" "$new"
 [[ $new == *'[2014193,"blocked"]'* ]] && ok "IPS logged the trojan request as blocked (sid 2014193)" || bad "IPS block logged" "$new"
 t  "IPS alerts name the affected device (inbound alert -> testa)" sh -c "secbox ips alerts 1 | grep 'id check returned root' | tail -1 | grep -q '^testa |'"
-t  "IPS sees TLS server names from devices"            sh -c "tail -n 3000 /var/log/suricata/eve.json | grep '\"event_type\":\"tls\"' | grep -q '10.66.66.2'"
+t  "IPS sees TLS server names from devices"            sh -c "tail -n 20000 /var/log/suricata/eve.json | grep '\"event_type\":\"tls\"' | grep -qF '\"'$IPA'\"'"
 
 echo "== 8. Monitoring per device"
-t  "per-device DNS activity recorded (testa)"          sh -c "journalctl -q -u unbound --since -15min -o cat | grep -q '10.66.66.2'"
+t  "per-device DNS activity recorded (testa)"          sh -c "journalctl -q -u unbound --since -15min -o cat | grep -qF \"$IPA \""
 t  "traffic report runs and lists testa"               sh -c "secbox traffic 2>&1 | grep -q testa"
 t  "hourly upload/leak guard runs"                     secbox flowguard
 t  "device list shows handshake for testa"             sh -c "secbox list | grep testa | grep -vq never"

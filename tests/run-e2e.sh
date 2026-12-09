@@ -18,9 +18,15 @@ cleanup() {
   bash ./vpn-harness.sh down >/dev/null 2>&1
   systemctl start secbox-health.timer >/dev/null 2>&1
   for d in testa testb; do secbox remove "$d" --yes >/dev/null 2>&1; done
+  secbox set AUTO_QUARANTINE "$AQ" >/dev/null 2>&1
   echo "(test devices and harness removed)"
 }
+# Auto-quarantine is tested by run-attacks.sh. Pause it here: the hourly monitor looks
+# back an hour, so lookups from a recent attack run (same test address) would otherwise
+# get testa cut off mid-suite. The original setting is restored on exit.
+AQ=$(. /etc/secbox/secbox.env; echo "${AUTO_QUARANTINE:-no}")
 trap cleanup EXIT
+secbox set AUTO_QUARANTINE no >/dev/null
 # The 15-minute health check would (correctly) remove the harness's temporary firewall
 # rule mid-test; pause it while testing (the suite runs the check itself).
 systemctl stop secbox-health.timer
