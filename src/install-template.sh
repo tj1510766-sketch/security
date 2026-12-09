@@ -334,6 +334,10 @@ systemctl enable nftables >/dev/null 2>&1
 step "Setting up private DNS with malware/ad/tracker blocking"
 install -d /etc/unbound/unbound.conf.d
 [[ -f /etc/unbound/secbox-blocklist.conf ]] || echo "server:" >/etc/unbound/secbox-blocklist.conf
+# Encrypted-DNS provider names (cloudflare-dns.com, dns.google, ...): filled in by
+# 'secbox doh-refresh' below; refused so browsers fall back to SecBox DNS.
+[[ -f /etc/unbound/secbox-doh.conf ]] || echo "server:" >/etc/unbound/secbox-doh.conf
+chmod 644 /etc/unbound/secbox-doh.conf
 cat >/etc/unbound/secbox-policy.conf <<'EOF'
 # SecBox policy: tell browsers/OSes not to bypass this resolver
 server:
@@ -414,6 +418,7 @@ forward-zone:
 
 include: "/etc/unbound/secbox-blocklist.conf"
 include: "/etc/unbound/secbox-policy.conf"
+include: "/etc/unbound/secbox-doh.conf"
 EOF
 install -d /etc/systemd/system/unbound.service.d
 printf '[Unit]\nAfter=wg-quick@wg0.service\nWants=wg-quick@wg0.service\n[Service]\nRestart=on-failure\nRestartSec=5\n' \
@@ -439,6 +444,7 @@ if [[ -z $(dig +short +time=5 +tries=2 @127.0.0.1 archive.ubuntu.com A || true) 
 fi
 /usr/local/sbin/secbox set DNS_LOGGING "$DNS_LOGGING" >/dev/null || echo "WARNING: could not apply DNS logging setting"
 /usr/local/sbin/secbox blocklist-update || echo "Blocklist download failed for now; it retries weekly (run: sudo secbox blocklist-update)"
+/usr/local/sbin/secbox doh-refresh --quiet || echo "Encrypted-DNS provider lookup failed for now; it retries daily (run: sudo secbox doh-refresh)"
 
 # ----------------------------------------------------------------------------- 8. SSH hardening
 step "Hardening SSH (keys only, modern crypto, no root)"

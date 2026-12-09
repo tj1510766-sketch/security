@@ -10,7 +10,12 @@ set -uo pipefail
 . /etc/secbox/secbox.env
 PASS=0; FAIL=0; FAILED=()
 A="ip netns exec sbx-testa"; B="ip netns exec sbx-testb"; X="ip netns exec sbx-atk"
-GW4="${WG_NET4_PREFIX}.1"; TA="${WG_NET4_PREFIX}.2"; TB="${WG_NET4_PREFIX}.3"
+GW4="${WG_NET4_PREFIX}.1"
+# Test devices get the next free addresses (real devices may hold .2/.3), so look them up.
+# A wrong TA would make fwd_udp's conntrack check vacuous (always "not forwarded").
+dev_ip() { grep -m1 '^Address' "/etc/secbox/clients/$1.conf" | grep -oE '[0-9]+(\.[0-9]+){3}'; }
+TA=$(dev_ip testa); TB=$(dev_ip testb)
+[[ -n $TA && -n $TB ]] || { echo "cannot find testa/testb addresses"; exit 1; }
 ok()   { PASS=$((PASS+1)); printf '  [PASS] %s\n' "$1"; }
 bad()  { FAIL=$((FAIL+1)); FAILED+=("$1"); printf '  [FAIL] %s   (%s)\n' "$1" "${2:-}"; }
 t()    { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name" "expected success"; fi; }
@@ -56,6 +61,29 @@ tn "plain DNS to Google over IPv6"                                $A dig +time=2
 tn "DNS-over-HTTPS to Cloudflare over IPv6"                       https_ok "$A" "https://[2606:4700:4700::1111]/dns-query?name=x.com"
 tn "DNS-over-HTTPS to Quad9 by IP"                                https_ok "$A" "https://9.9.9.9/dns-query?name=x.com"
 tn "DNS-over-HTTPS to AdGuard by hostname"                        https_ok "$A" "https://dns.adguard-dns.com/dns-query?name=x.com"
+# What browsers really do: look up the provider's NAME and use whatever address it returns.
+# 2026-12-09 a PC bypassed SecBox this way (cloudflare-dns.com -> 104.16.248.249, which
+# was not on the fixed address list).
+for d in cloudflare-dns.com mozilla.cloudflare-dns.com chrome.cloudflare-dns.com dns.quad9.net doh.opendns.com dns.nextdns.io; do
+  [[ $(rcode "$A" "$d") == NXDOMAIN ]] && ok "DoH provider name refused by SecBox DNS ($d)" || bad "DoH name refused ($d)" "got $(rcode "$A" "$d")"
+done
+tn "browser DoH by hostname (cloudflare-dns.com)"                 https_ok "$A" "https://cloudflare-dns.com/dns-query?name=x.com"
+DOHL=/var/lib/secbox/doh/learned4
+n=$(grep -c . "$DOHL" 2>/dev/null || echo 0)
+(( n >= 20 )) && ok "provider addresses learned by doh-refresh ($n IPv4)" || bad "DoH addresses learned" "only $n in $DOHL"
+# Skip SecBox DNS entirely: connect to every learned provider address on 443 (DoH) and 853 (DoT).
+leaked=$(while read -r ip; do echo "$ip 443"; echo "$ip 853"; done <"$DOHL" |
+  xargs -P 24 -n 2 sh -c 'ip netns exec sbx-testa timeout 3 bash -c "exec 3<>/dev/tcp/$0/$1" 2>/dev/null && echo "$0:$1"' | paste -sd' ')
+[[ -z $leaked ]] && ok "no learned DoH/DoT provider address reachable from a device ($n addresses x 2 ports)" || bad "learned DoH addresses blocked" "reachable: $leaked"
+cf=$(grep -v : /var/lib/secbox/doh/hosts/cloudflare-dns.com 2>/dev/null | head -1)
+dohq() { $1 curl -sS -o /dev/null --max-time 6 -H 'accept: application/dns-json' --resolve "cloudflare-dns.com:443:$2" "https://cloudflare-dns.com/dns-query?name=example.com&type=A"; }
+t  "control: the same DoH request works from the server itself ($cf)"   dohq "" "$cf"
+tn "browser DoH straight to cloudflare-dns.com's address ($cf)"   dohq "$A" "$cf"
+[[ $(rcode "$A" example.com) == NOERROR ]] && ok "after DoH fails, the device falls back to SecBox DNS" || bad "fallback to SecBox DNS"
+rm -f /var/lib/secbox/traffic/testa.bypass-blocked
+secbox flowguard >/dev/null 2>&1
+grep -q "testa: dns bypass: tried to use encrypted DNS" /var/lib/secbox/traffic/anomalies.log \
+  && ok "blocked DoH attempts detected and alerted (device named)" || bad "DoH bypass attempt alerted" "no 'dns bypass' line for testa"
 
 echo "== A4. Malicious website: DNS rebinding toward local/private addresses"
 r=$(answers "$A" localtest.me);       [[ -z $r ]] && ok "name resolving to 127.0.0.1 is stripped (localtest.me)"   || bad "rebinding to loopback stripped" "got $r"
