@@ -41,8 +41,8 @@ load_env() {
   : "${UPLOAD_ALERT_MB:=500}" "${AUTO_QUARANTINE:=no}" "${DNS_LOGGING:=yes}" "${QUARANTINE:=}"
   : "${CT_LIMIT_PER_DEVICE:=4096}" "${MODULE_LOCK:=no}" "${SMTP_BLOCK:=yes}" "${SSH_MFA:=no}" "${REBOOT_TIME:=17:30}"
   : "${RESEND_TO:=}" "${RESEND_FROM:=onboarding@resend.dev}" "${RESEND_API:=https://api.resend.com/emails}"
-  : "${DATA_RETENTION_DAYS:=1}" "${BACKUP_EMAIL:=yes}"
-  : "${GAP_PORT:=8695}" "${GAP_VALID_DAYS:=14}" "${GAP_RETENTION_DAYS:=90}"
+  : "${DATA_RETENTION_DAYS:=1}" "${BACKUP_EMAIL:=yes}" "${UPLOAD_BASELINE_DAYS:=14}"
+  : "${GAP_PORT:=8695}" "${GAP_VALID_DAYS:=14}" "${GAP_RETENTION_DAYS:=90}" "${GAP_EMAIL:=off}" "${GAP_VERIFY_URL:=}" "${GAP_PAY_URL:=}"
   : "${GAP_ASSESSOR_NAME:=}" "${GAP_ASSESSOR_QUALS:=}" "${GAP_ASSESSOR_BUSINESS:=}" "${GAP_ASSESSOR_CONTACT:=}"
   SERVICES=("${CORE_SERVICES[@]}")
   [[ $IPS_MODE != off ]] && SERVICES+=(secbox-ips)
@@ -688,6 +688,9 @@ GAP_SIGN_PUB="$GAP_ETC/report-sign.pub"
 GAP_SHARE="${SECBOX_GAP_SHARE:-/usr/local/share/secbox}"
 E8BIN="${SECBOX_E8_BIN:-/usr/local/sbin/secbox-e8}"
 GAP_USER="secbox-gap"
+GAP_STRIPE_BIN="${SECBOX_GAP_STRIPE_BIN:-/usr/local/sbin/secbox-gap-stripe}"
+GAP_STRIPE_KEY="$ETC_DIR/stripe.key"
+GAP_STRIPE_DIR="$GAP_DIR/stripe"
 
 gap_valid_name() { [[ ${1:-} =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "client name: 1-32 letters, numbers, - or _"; }
 gap_cdir()  { echo "$GAP_DIR/$1"; }
@@ -711,6 +714,17 @@ gap_sign_setup() {   # dedicated report-signing key, separate from every other k
   fi
 }
 gap_key_fpr() { openssl pkey -in "$GAP_SIGN_PUB" -pubin -outform DER 2>/dev/null | sha256sum | cut -c1-64; }
+gap_pubkey() {  # export the report-signing public key so recipients can verify reports; PEM on stdout, details on stderr
+  gap_sign_setup
+  [[ -s $GAP_SIGN_PUB ]] || die "no report-signing public key on this gateway"
+  { echo "Report-signing public key (ed25519). Publish it where recipients can find it${GAP_VERIFY_URL:+, e.g. $GAP_VERIFY_URL}."
+    echo "Fingerprint (SHA-256): $(gap_key_fpr)"
+    echo "Save it as report-sign.pub, then verify a report with:"
+    echo "  sha256sum -c <report>.pdf.sha256"
+    echo "  openssl pkeyutl -verify -pubin -inkey report-sign.pub -rawin -in <report>.pdf -sigfile <report>.pdf.sig"
+    echo "----- copy the key below into report-sign.pub -----"; } >&2
+  cat "$GAP_SIGN_PUB"
+}
 
 gap_tokens_rebuild() {   # index: token_hash <TAB> client <TAB> expiry_epoch  (root-owned, group-readable)
   local tmp c; tmp=$(mktemp)
@@ -800,6 +814,9 @@ cmd_gap() {
   case $sub in
     add)        gap_add "$@" ;;
     mark-paid)  gap_cmd_markpaid "$@" ;;
+    pay)        gap_pay ;;
+    stripe-key) gap_stripe_key ;;
+    poll)       gap_poll "${1:-}" ;;
     qr)         gap_qr "$@" ;;
     list)       gap_list ;;
     review)     gap_review "$@" ;;
@@ -812,6 +829,7 @@ cmd_gap() {
     finalise|finalize) gap_finalise "$@" ;;
     send)       gap_send "$@" ;;
     verify)     gap_verify "$@" ;;
+    pubkey)     gap_pubkey ;;
     delete)     gap_delete "$@" ;;
     keep)       gap_valid_name "${1:-}"; [[ -d $GAP_DIR/${1:-} ]] || die "no client '${1:-}'"; gap_meta_set "$1" keep "${2:-yes}"; info "keep=${2:-yes} for '$1'" ;;
     help|"")    gap_help ;;
@@ -820,12 +838,14 @@ cmd_gap() {
 }
 
 gap_add() {
-  local client="" invoice="" email="" valid="${GAP_VALID_DAYS}"
+  local client="" invoice="" email="" valid="${GAP_VALID_DAYS}" paysrc="manual" payref=""
   client=${1:-}; shift || true
   while (( $# )); do case $1 in
     --invoice) invoice=${2:-}; shift;;
     --email)   email=${2:-}; shift;;
     --valid-days) valid=${2:-}; shift;;
+    --paid-source) paysrc=${2:-manual}; shift;;
+    --paid-ref)    payref=${2:-}; shift;;
     *) die "usage: secbox gap add <client> --invoice <n> --email <addr> [--valid-days N]";;
   esac; shift; done
   gap_valid_name "$client"
@@ -849,7 +869,7 @@ gap_add() {
   gap_meta_set "$client" valid_days "$valid"
   gap_meta_set "$client" expiry "$exp"
   gap_meta_set "$client" token_hash "$th"
-  gap_mark_paid "$client" manual "invoice:$invoice"
+  gap_mark_paid "$client" "$paysrc" "${payref:-invoice:$invoice}"
   printf '%s' "$tok" >"$d/.token"; chmod 600 "$d/.token"
   printf 'name=%s\ncontact=\n' "$client" >"$d/e8/profile"
   local oct; oct=$(gap_peer_add "$client")
@@ -926,6 +946,111 @@ gap_list() {
     printf '%-16s %-10s %-10s %-12s %s\n' "$c" "${st:-?}" "${inv:-–}" \
       "$(date -u -d "@${exp:-0}" '+%F' 2>/dev/null || echo '–')" "${n} answers"
   done
+  [[ -n ${GAP_PAY_URL:-} ]] && { echo; echo "Payment link (send to a client, then 'gap add' once paid): $GAP_PAY_URL"; }
+}
+
+gap_pay() {  # show the Stripe payment link to send a prospective client before creating them
+  [[ -n ${GAP_PAY_URL:-} ]] || die "no payment link set. Add it with: sudo secbox set GAP_PAY_URL <https://buy.stripe.com/...>"
+  echo "Payment link for a gap assessment:"
+  echo "  $GAP_PAY_URL"
+  echo
+  echo "Send it to the client. Once Stripe shows the payment, create them with:"
+  echo "  sudo secbox gap add <client> --invoice <Stripe payment/invoice ref> --email <client email>"
+  echo
+  echo "(The gateway exposes no public endpoint: payment is confirmed by you in Stripe, then recorded here.)"
+}
+
+gap_slug_from() { # name email -> a unique, valid gap client slug on stdout
+  local base
+  base=$(tr 'A-Z' 'a-z' <<<"${1:-}" | tr -c 'a-z0-9' '-' | sed 's/-\{2,\}/-/g; s/^-//; s/-$//')
+  [[ -z $base ]] && base=$(sed 's/@.*//' <<<"${2:-}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '-' | sed 's/-\{2,\}/-/g; s/^-//; s/-$//')
+  [[ -z $base ]] && base=client
+  base=${base:0:24}
+  local s=$base i=2
+  while [[ -d $GAP_DIR/$s ]]; do s="${base}-$i"; i=$((i+1)); done
+  echo "$s"
+}
+
+gap_email_client() { # client -> email the client their onboarding/progress (payment received, how to start)
+  [[ ${GAP_EMAIL:-off} == on ]] || return 0
+  email_ready || return 0
+  local c=$1 to link tmp wgqr sheet conf exp
+  to=$(gap_meta_get "$c" email); [[ -n $to ]] || return 0
+  link=$(gap_link "$c" 2>/dev/null) || return 0
+  exp=$(date -u -d "@$(gap_meta_get "$c" expiry)" '+%F' 2>/dev/null || echo "its expiry")
+  tmp=$(mktemp -d); wgqr="$tmp/wireguard-qr.png"; sheet="$tmp/how-to-start.html"; conf="$tmp/secbox-gap-$c.conf"
+  cp "$GAP_DIR/$c/wg.conf" "$conf" 2>/dev/null || : >"$conf"
+  qrencode -o "$wgqr" -s 8 <"$GAP_DIR/$c/wg.conf" 2>/dev/null || : >"$wgqr"
+  gap_instructions "$c" "$link" >"$sheet" 2>/dev/null || : >"$sheet"
+  local save_to=$RESEND_TO; RESEND_TO=$to
+  email_report "Payment received — your Essential Eight gap assessment is ready" \
+"Thank you — your payment has been received and your Essential Eight gap assessment is set up.
+
+Where things stand:
+  [x] 1. Payment received
+  [ ] 2. Complete the assessment   <-- you are here
+  [ ] 3. Assessor review
+  [ ] 4. Signed report issued to you
+
+To start (about 15 minutes, on your phone):
+  1. Install the free WireGuard app (from the App Store or Google Play).
+  2. Open the attached profile ($(basename "$conf")) in WireGuard, or scan the attached QR (wireguard-qr.png), and switch the tunnel on.
+  3. While connected, open this link in your phone browser:
+       $link
+  4. Answer the questions (Yes / No / Not sure / N/A). You can save and come back; then Submit.
+
+Your answers stay on your assessor's own gateway. The link works until $exp and stops working once you submit.
+The one-page instructions are attached. Reply to this email if you need a hand." \
+    "" "$conf" "$wgqr" "$sheet" \
+    && { RESEND_TO=$save_to; logger -t secbox "gap: onboarding email sent to client '$c'" || true; rm -rf "$tmp"; return 0; } \
+    || { RESEND_TO=$save_to; rm -rf "$tmp"; return 1; }
+}
+
+gap_stripe_key() {  # store the Stripe secret key (read from stdin so it never lands in argv/history)
+  need_root "gap stripe-key"; load_env
+  printf 'Paste your Stripe RESTRICTED (read-only) secret key, then press Enter and Ctrl-D:\n' >&2
+  local k; k=$(cat); k=$(tr -cd 'A-Za-z0-9_' <<<"$k")
+  [[ $k =~ ^(r|s)k_(live|test)_[A-Za-z0-9]+$ ]] || die "that does not look like a Stripe secret key (expected rk_live_… / sk_live_… or a _test_ key)"
+  install -d -m 700 "$ETC_DIR"; ( umask 077; printf '%s' "$k" >"$GAP_STRIPE_KEY" ); chmod 600 "$GAP_STRIPE_KEY"
+  logger -t secbox "gap: Stripe API key stored" || true
+  echo "Stored (root-only). The gateway polls Stripe every minute; new payments create the client automatically."
+  echo "Test now: sudo secbox gap poll"
+}
+
+gap_poll() {  # poll Stripe for new paid gap-assessment payments and create each client (runs every minute via timer)
+  need_root "gap poll"; load_env
+  local quiet=${1:-}
+  [[ -s $GAP_STRIPE_KEY ]] || { [[ $quiet == --quiet ]] || echo "Stripe polling is off (no key). Add one: sudo secbox gap stripe-key"; return 0; }
+  [[ -n ${GAP_PAY_URL:-} ]] || { [[ $quiet == --quiet ]] || warn "GAP_PAY_URL is not set; set it to your payment link so payments can be matched"; return 0; }
+  [[ -x $GAP_STRIPE_BIN ]] || { warn "secbox-gap-stripe is not installed"; return 0; }
+  install -d -m 700 "$GAP_STRIPE_DIR"; local seen="$GAP_STRIPE_DIR/processed"; touch "$seen"
+  local out
+  out=$(STRIPE_KEY="$(tr -d '\r\n' <"$GAP_STRIPE_KEY")" GAP_PAY_URL="$GAP_PAY_URL" "$GAP_STRIPE_BIN" 2>"$GAP_STRIPE_DIR/err") \
+    || { warn "Stripe poll failed: $(tr -d '\n' <"$GAP_STRIPE_DIR/err" | head -c 200)"; return 1; }
+  local sid pi email name amount cur created n=0 slug ref
+  while IFS=$'\t' read -r sid pi email name amount cur created; do
+    [[ -n $sid ]] || continue
+    grep -qxF "$sid" "$seen" && continue
+    if [[ -z $email ]]; then
+      echo "$sid" >>"$seen"
+      notify "SecBox $(host): gap payment with no email" high "warning" \
+        "A paid gap assessment ($sid) had no customer email, so no client was created. Create it by hand: sudo secbox gap add <name> --invoice $sid --email <addr>"
+      continue
+    fi
+    slug=$(gap_slug_from "$name" "$email")
+    ref=$(sed 's#[^A-Za-z0-9/_-]#_#g' <<<"${pi:-$sid}"); ref=${ref:0:40}
+    if ( gap_add "$slug" --invoice "$ref" --email "$email" --paid-source stripe --paid-ref "$sid" >/dev/null 2>&1 ); then
+      echo "$sid" >>"$seen"; n=$((n+1))
+      gap_email_client "$slug" || warn "client '$slug' created but the onboarding email failed (check: secbox email status)"
+      local told; [[ ${GAP_EMAIL:-off} == on ]] && told="emailed their start link" || told="send them the QR: sudo secbox gap qr $slug"
+      notify "SecBox $(host): gap assessment PAID — $slug" high "moneybag,memo" \
+        "$email paid${amount:+ ($amount $cur)} via Stripe ($sid). Client '$slug' created and $told."
+      logger -t secbox "gap: stripe payment $sid -> client '$slug'" || true
+    else
+      warn "could not create a client for Stripe payment $sid (tried slug '$slug')"
+    fi
+  done <<<"$out"
+  [[ $quiet == --quiet ]] || echo "Stripe poll complete: $n new client(s)."
 }
 
 gap_review() {
@@ -1115,6 +1240,9 @@ gap_help() { cat <<'EOF'
 secbox gap — paid Essential Eight gap assessment (client fills a form; you issue a signed report)
 
   add <client> --invoice <n> --email <addr> [--valid-days N]   Create a PAID client + QR (default 14 days)
+  pay                             Show the Stripe payment link to send a client (set GAP_PAY_URL)
+  stripe-key                      Store your Stripe (restricted, read-only) key to auto-create paid clients
+  poll                            Check Stripe now for new payments and create their clients (runs every minute)
   mark-paid <client> [--source X] [--ref Y]                    Record a payment (manual / future Stripe)
   qr <client>                     Re-show the WireGuard QR, form link and printable instruction sheet
   list                            All gap clients and their status
@@ -1126,6 +1254,7 @@ secbox gap — paid Essential Eight gap assessment (client fills a form; you iss
   finalise <client>               Lock + sign a numbered PDF (signature + SHA-256)
   send <client>                   Email the finalised report to the client (Resend)
   verify <report.pdf>             Check a signed PDF against this gateway's key
+  pubkey                          Export the report-signing public key (publish it for recipients to verify)
   delete <client> | --all         Erase a client's data now
 EOF
 }
@@ -1278,6 +1407,7 @@ EOF
 <li>Check the signature against the assessor's published key with OpenSSL:<br>
 <code>openssl pkeyutl -verify -pubin -inkey report-sign.pub -rawin -in $(ghx "$rid")-v$(ghx "$ver").pdf -sigfile $(ghx "$rid")-v$(ghx "$ver").pdf.sig</code></li>
 </ol>
+<p>The assessor's report-signing key (ed25519) has fingerprint <code>$(ghx "$(gap_key_fpr 2>/dev/null)")</code>${GAP_VERIFY_URL:+ and is published at <code>$(ghx "$GAP_VERIFY_URL")</code>}. Check the fingerprint matches before you trust the key.</p>
 <p>Any change to a single byte of the PDF makes verification fail. The assessor can confirm authenticity directly with <code>sudo secbox gap verify &lt;file.pdf&gt;</code>.</p>
 </div>
 
@@ -1386,6 +1516,7 @@ gap_finalise() {
 
 gap_send() {
   local c=${1:-}; gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  [[ ${GAP_EMAIL:-off} == on ]] || die "sending client gap-assessment data off the gateway is OFF. By default it stays here. Enable: sudo secbox set GAP_EMAIL on"
   email_ready || die "email is not set up (see: secbox email)"
   local rid ver base to; rid=$(gap_meta_get "$c" report_id); ver=$(gap_meta_get "$c" report_version)
   [[ -n $rid && -n $ver ]] || die "finalise the report first: secbox gap finalise $c"
@@ -1402,7 +1533,8 @@ The report is signed. To confirm it is genuine and unaltered, keep the three att
   sha256sum -c $rid-v$ver.pdf.sha256
   openssl pkeyutl -verify -pubin -inkey report-sign.pub -rawin -in $rid-v$ver.pdf -sigfile $rid-v$ver.pdf.sig
 SHA-256: $(cut -d' ' -f1 "$base.pdf.sha256")
-Signing-key fingerprint: $(gap_key_fpr)
+Signing-key fingerprint: $(gap_key_fpr)${GAP_VERIFY_URL:+
+The signing key is also published at: $GAP_VERIFY_URL}
 
 Please reply to this email with any questions." \
     "" "$base.pdf" "$base.pdf.sig" "$base.pdf.sha256" "$GAP_SIGN_PUB" \
@@ -1411,6 +1543,7 @@ Please reply to this email with any questions." \
 }
 
 gap_email_draft() { # on submit: high-priority draft to the admin for human-in-the-loop review
+  [[ ${GAP_EMAIL:-off} == on ]] || return 0   # client data never leaves the gateway unless the admin opts in
   email_ready || return 0
   local c=$1 tmp; tmp=$(mktemp)
   gap_report_html "$c" draft DRAFT 0 >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
@@ -1709,7 +1842,7 @@ MODLOCK_PRELOAD="wireguard veth nf_conntrack_netlink nfnetlink_queue nft_queue n
 
 seal_paths() { # files whose unexpected change means tampering
   local p
-  for p in /usr/local/sbin/secbox /usr/local/sbin/secbox-panel /usr/local/sbin/secbox-e8 /usr/local/sbin/secbox-vulnscan /usr/local/sbin/secbox-gapform /usr/local/sbin/secbox-login-alert \
+  for p in /usr/local/sbin/secbox /usr/local/sbin/secbox-panel /usr/local/sbin/secbox-e8 /usr/local/sbin/secbox-vulnscan /usr/local/sbin/secbox-gapform /usr/local/sbin/secbox-gap-stripe /usr/local/sbin/secbox-login-alert \
            /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/sudoers /etc/sudoers.d/* \
            /etc/pam.d/sshd /etc/pam.d/login /etc/pam.d/sudo /etc/pam.d/su /etc/pam.d/common-* \
            /etc/passwd /etc/group /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys \
@@ -1832,7 +1965,7 @@ peer_check() { # rogue VPN peers = hidden backdoor access to the network
 
 watchdog_timers() { # monitoring that is switched off must not go unnoticed
   local t
-  for t in secbox-health secbox-daily secbox-weekly secbox-flowguard; do
+  for t in secbox-health secbox-daily secbox-weekly secbox-flowguard secbox-gap-poll; do
     [[ -f /etc/systemd/system/$t.timer ]] || continue
     systemctl is-enabled --quiet "$t.timer" 2>/dev/null && systemctl is-active --quiet "$t.timer" && continue
     if systemctl enable --now "$t.timer" >/dev/null 2>&1; then echo "monitoring timer $t had been switched off - re-enabled"
@@ -2283,7 +2416,7 @@ cmd_status() {
   printf '  %-28s %s\n' "Intrusion prevention:" "$IPS_MODE"
   printf '  %-28s %s\n' "Encrypted-DNS bypass block:" "$DOH_BLOCK$([[ $DOH_BLOCK == yes ]] && echo " ($(cat "$DOH_DIR/learned4" "$DOH_DIR/learned6" 2>/dev/null | wc -l) provider addresses learned, refreshed $(cat "$DOH_DIR/last-refresh" 2>/dev/null || echo never))")"
   printf '  %-28s %s\n' "Vulnerabilities:" "$([[ -x $VULN ]] && "$VULN" report --summary 2>/dev/null || echo 'no scan yet: sudo secbox vulnscan run')"
-  printf '  %-28s %s\n' "Data kept (device activity):" "${DATA_RETENTION_DAYS:-1} day(s), then auto-deleted  (DNS logging: $DNS_LOGGING)"
+  printf '  %-28s %s\n' "Data kept (device activity):" "activity logs ${DATA_RETENTION_DAYS:-1} day(s), then auto-deleted; upload baseline ${UPLOAD_BASELINE_DAYS:-14} day(s) of byte totals only  (DNS logging: $DNS_LOGGING; no new-destination tracking)"
   printf '  %-28s %s\n' "Vulnerability auto-fix:" "$(vuln_autofix_state)"
   printf '  %-28s %s\n' "Gap assessments:" "$(ls "$GAP_DIR"/*/meta >/dev/null 2>&1 && echo "$(ls -1d "$GAP_DIR"/*/ 2>/dev/null | wc -l) client(s)  (secbox gap list)" || echo none)"
   printf '  %-28s %s\n' "Email reports:" "$(email_ready && echo "on -> $RESEND_TO (last: $(cat "$STATE_DIR/email-last" 2>/dev/null || echo 'none yet'); offsite backup weekly: ${BACKUP_EMAIL:-yes})" || echo off)"
@@ -2447,8 +2580,11 @@ retention_enforce() {
   find /var/log/suricata -maxdepth 1 -type f \( -name 'eve.json.*' -o -name 'fast.log.*' -o -name 'stats.log*' \)     -mtime +"$days" -delete 2>/dev/null || true
   # The system journal holds the DNS query log (every domain each device visits): expire it to the window
   journalctl --vacuum-time="${days}d" >/dev/null 2>&1 || true
-  # Per-device hourly byte counts: keep only the window (plus a little, for the upload-average baseline)
-  rows=$(( days * 24 )); (( rows < 24 )) && rows=24
+  # Per-device hourly byte counts hold upload/download totals only (no destinations), so they are
+  # kept for the upload-anomaly baseline window (UPLOAD_BASELINE_DAYS), independent of the activity-log
+  # retention above. Trim to that window.
+  local bdays=${UPLOAD_BASELINE_DAYS:-14}; [[ $bdays =~ ^[0-9]+$ ]] || bdays=14
+  rows=$(( bdays * 24 )); (( rows < 24 )) && rows=24
   local f
   for f in "$TRAFFIC_DIR"/*.csv; do
     [[ -e $f ]] || continue
@@ -2495,11 +2631,12 @@ cmd_flowguard() {
     (( rx < lrx )) && lrx=0; (( tx < ltx )) && ltx=0          # counters reset (reboot/restart)
     up=$(( rx - lrx )); down=$(( tx - ltx ))
     echo "$rx $tx" >"$TRAFFIC_DIR/$name.last"
-    # rolling 7-day hourly average upload BEFORE adding this sample
-    avg=$( { tail -n 168 "$TRAFFIC_DIR/$name.csv" 2>/dev/null || true; } | awk -F, '{s+=$2; n++} END{print (n? int(s/n) : 0)}')
+    # rolling hourly average upload over the baseline window BEFORE adding this sample
+    local base_rows=$(( ${UPLOAD_BASELINE_DAYS:-14} * 24 )); (( base_rows < 24 )) && base_rows=24
+    avg=$( { tail -n "$base_rows" "$TRAFFIC_DIR/$name.csv" 2>/dev/null || true; } | awk -F, '{s+=$2; n++} END{print (n? int(s/n) : 0)}')
     echo "$now,$up,$down" >>"$TRAFFIC_DIR/$name.csv"
     n=$(wc -l <"$TRAFFIC_DIR/$name.csv")
-    local keep=$(( ${DATA_RETENTION_DAYS:-1} * 24 )); (( keep < 24 )) && keep=24
+    local keep=$base_rows
     (( n > keep )) && { tail -n "$keep" "$TRAFFIC_DIR/$name.csv" >"$TRAFFIC_DIR/$name.csv.t"; mv "$TRAFFIC_DIR/$name.csv.t" "$TRAFFIC_DIR/$name.csv"; }
 
     local reason=""
@@ -2929,7 +3066,11 @@ cmd_set() {
     VULN_AUTOFIX) [[ $v == safe || $v == off ]] || die "VULN_AUTOFIX must be safe or off (risky fixes are never automatic)" ;;
     RESEND_FROM) [[ $v =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "RESEND_FROM must be one email address on a domain verified in Resend" ;;
     DATA_RETENTION_DAYS) [[ $v =~ ^[0-9]+$ && $v -ge 1 && $v -le 90 ]] || die "DATA_RETENTION_DAYS must be a number from 1 to 90 (days of device-activity logs to keep)" ;;
-    *) die "settable: UPLOAD_ALERT_MB <n> | CT_LIMIT_PER_DEVICE <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no) | RESEND_TO <emails> | RESEND_FROM <email> | VULN_AUTOFIX safe|off | BACKUP_EMAIL yes|no | DATA_RETENTION_DAYS <1-90>" ;;
+    UPLOAD_BASELINE_DAYS) [[ $v =~ ^[0-9]+$ && $v -ge 1 && $v -le 90 ]] || die "UPLOAD_BASELINE_DAYS must be a number from 1 to 90 (days of per-device byte totals kept for the upload-anomaly baseline; no destinations)" ;;
+    GAP_EMAIL) [[ $v == on || $v == off ]] || die "GAP_EMAIL must be on or off (off = client gap-assessment data never leaves the gateway)" ;;
+    GAP_VERIFY_URL) [[ -z $v || $v =~ ^https?://[A-Za-z0-9./_%+-]+$ ]] || die "GAP_VERIFY_URL must be an http(s) URL (where recipients get your report-signing key), or empty" ;;
+    GAP_PAY_URL) local payre='^https://[A-Za-z0-9.-]+/[][A-Za-z0-9./_%?=&+-]*$'; [[ -z $v || $v =~ $payre ]] || die "GAP_PAY_URL must be an https payment URL (e.g. https://buy.stripe.com/...), or empty" ;;
+    *) die "settable: UPLOAD_ALERT_MB <n> | UPLOAD_BASELINE_DAYS <1-90> | CT_LIMIT_PER_DEVICE <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no) | RESEND_TO <emails> | RESEND_FROM <email> | VULN_AUTOFIX safe|off | BACKUP_EMAIL yes|no | DATA_RETENTION_DAYS <1-90> | GAP_EMAIL on|off | GAP_VERIFY_URL <url> | GAP_PAY_URL <url>" ;;
   esac
   set_env "$k" "$v"; load_env
   case $k in

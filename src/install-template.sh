@@ -38,9 +38,13 @@ AUTO_QUARANTINE="${AUTO_QUARANTINE:-no}"    # yes = cut a device off automatical
 DOH_BLOCK="${DOH_BLOCK:-yes}"          # stop apps bypassing SecBox with their own encrypted DNS
 DNS_LOGGING="${DNS_LOGGING:-yes}"      # record which services each device contacts (for reports)
 DATA_RETENTION_DAYS="${DATA_RETENTION_DAYS:-1}"  # days of per-device activity logs to keep, then auto-delete
+UPLOAD_BASELINE_DAYS="${UPLOAD_BASELINE_DAYS:-14}"  # days of per-device byte totals (no destinations) kept for the upload-anomaly baseline
 GAP_PORT="${GAP_PORT:-8695}"           # gap-assessment form port (VPN-only)
 GAP_VALID_DAYS="${GAP_VALID_DAYS:-14}" # how long a client gap-assessment link works
 GAP_RETENTION_DAYS="${GAP_RETENTION_DAYS:-90}"  # delete a client's answers this long after their report
+GAP_EMAIL="${GAP_EMAIL:-off}"          # off = client gap-assessment data (drafts/reports) never leaves the gateway
+GAP_VERIFY_URL="${GAP_VERIFY_URL:-}"   # where recipients can get your report-signing public key (shown in reports)
+GAP_PAY_URL="${GAP_PAY_URL:-}"         # Stripe (or other) payment link you send clients before creating them
 GAP_ASSESSOR_NAME="${GAP_ASSESSOR_NAME:-}"       # your name on the report
 GAP_ASSESSOR_QUALS="${GAP_ASSESSOR_QUALS:-}"     # your qualifications on the report
 GAP_ASSESSOR_BUSINESS="${GAP_ASSESSOR_BUSINESS:-}"  # your business name on the report
@@ -51,7 +55,7 @@ SMTP_BLOCK="${SMTP_BLOCK:-auto}"       # yes = VPN devices cannot send mail dire
 LOCK_CLOUD_USERS="${LOCK_CLOUD_USERS:-yes}"  # yes = disable unused default cloud logins (linuxuser/ubuntu)
 # =============================================================================
 
-SECBOX_VERSION="1.4.0"
+SECBOX_VERSION="1.4.1"
 WG_NET4_PREFIX="10.66.66"
 WG_NET6_PREFIX="fd42:42:42::"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
@@ -213,6 +217,12 @@ __SECBOX_GAPFORM__
 SECBOX_GAPFORM_EOF
 chmod 755 /usr/local/sbin/secbox-gapform
 
+# read-only Stripe poller (outbound HTTPS only; creates a client when a gap-assessment payment lands)
+cat >/usr/local/sbin/secbox-gap-stripe <<'SECBOX_GAP_STRIPE_EOF'
+__SECBOX_GAP_STRIPE__
+SECBOX_GAP_STRIPE_EOF
+chmod 755 /usr/local/sbin/secbox-gap-stripe
+
 # dedicated unprivileged user for the client-facing form (never runs as root)
 id -u secbox-gap >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --no-create-home \
   --shell /usr/sbin/nologin --user-group secbox-gap
@@ -321,9 +331,13 @@ UPLOAD_ALERT_MB="$UPLOAD_ALERT_MB"
 AUTO_QUARANTINE="$AUTO_QUARANTINE"
 DNS_LOGGING="$DNS_LOGGING"
 DATA_RETENTION_DAYS="$DATA_RETENTION_DAYS"
+UPLOAD_BASELINE_DAYS="$UPLOAD_BASELINE_DAYS"
 GAP_PORT="$GAP_PORT"
 GAP_VALID_DAYS="$GAP_VALID_DAYS"
 GAP_RETENTION_DAYS="$GAP_RETENTION_DAYS"
+GAP_EMAIL="$GAP_EMAIL"
+GAP_VERIFY_URL="$GAP_VERIFY_URL"
+GAP_PAY_URL="$GAP_PAY_URL"
 GAP_ASSESSOR_NAME="$GAP_ASSESSOR_NAME"
 GAP_ASSESSOR_QUALS="$GAP_ASSESSOR_QUALS"
 GAP_ASSESSOR_BUSINESS="$GAP_ASSESSOR_BUSINESS"
@@ -851,8 +865,9 @@ mk_job health "health check"                    $'OnBootSec=3min\nOnUnitActiveSe
 mk_job daily  "daily integrity, backup, report" $'OnCalendar=*-*-* 19:00:00\nRandomizedDelaySec=20m\nPersistent=true' "daily --quiet"
 mk_job flowguard "hourly upload & leak monitor"   $'OnCalendar=hourly\nRandomizedDelaySec=2m\nPersistent=true'        "flowguard"
 mk_job weekly "weekly blocklist + audit"        $'OnCalendar=Sun *-*-* 16:00:00\nRandomizedDelaySec=30m\nPersistent=true' "weekly"
+mk_job gap-poll "gap-assessment Stripe payment poll" $'OnBootSec=2min\nOnUnitActiveSec=60s'                           "gap poll --quiet"
 systemctl daemon-reload
-systemctl enable --now secbox-health.timer secbox-daily.timer secbox-weekly.timer secbox-flowguard.timer >/dev/null 2>&1
+systemctl enable --now secbox-health.timer secbox-daily.timer secbox-weekly.timer secbox-flowguard.timer secbox-gap-poll.timer >/dev/null 2>&1
 
 cat >/etc/update-motd.d/99-secbox <<'EOF'
 #!/bin/sh

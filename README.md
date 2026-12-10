@@ -38,11 +38,13 @@ Only download SecBox from this repository's [Releases](https://github.com/tj1510
 6. [Lock down admin access (VPN-only SSH, MFA)](#6-lock-down-admin-access)
 7. [The control panel](#7-the-control-panel)
 8. [Data & leak protection](#8-data--leak-protection)
+    - [How little SecBox keeps (data minimisation)](#how-little-secbox-keeps-data-minimisation)
 9. [Self-protection](#9-self-protection)
 10. [Essential Eight (ACSC)](#10-essential-eight-acsc)
+    - [Paid "gap assessment" for clients](#103-paid-gap-assessment-for-clients-sudo-secbox-gap)
 11. [Alerts: what they mean and what to do](#11-alerts-what-they-mean-and-what-to-do)
 12. [Updates, QA, vulnerability scan and email reports](#12-updates-qa-vulnerability-scan-and-email-reports)
-    - [Vulnerability scan](#vulnerability-scan-secbox-vulnscan) · [Automatic fixing](#automatic-fixing) · [Email reports](#email-reports-resend)
+    - [Threat intelligence](#threat-intelligence--always-up-to-date-not-ai) · [Vulnerability scan](#vulnerability-scan-secbox-vulnscan) · [Automatic fixing](#automatic-fixing) · [Email reports](#email-reports-resend)
 13. [Backup and recovery](#13-backup-and-recovery)
 14. [Routine checklists](#14-routine-checklists)
 15. [Troubleshooting & getting back in](#15-troubleshooting--getting-back-in)
@@ -282,15 +284,17 @@ Risky actions ask before they run (revoke, restore and accepting file changes de
 SecBox sits in front of every connected device, so every byte a device sends to the internet passes through it.
 
 ### What it monitors, per device
-- **How much data goes out and comes in**, sampled hourly from the tunnel's counters
-- **Every service contacted:** each DNS lookup is recorded against the device, along with what was blocked
+- **How much data goes out and comes in**, sampled hourly from the tunnel's counters. Byte totals per hour (no destinations) are kept for the upload-anomaly baseline (default **14 days**, `UPLOAD_BASELINE_DAYS`); everything else below is kept only for the activity-log window (`DATA_RETENTION_DAYS`, default 1 day).
+- **Every service contacted:** while `DNS_LOGGING` is on, each DNS lookup is recorded against the device, along with what was blocked — then auto-deleted at the retention window.
 - **Encrypted connections by server name** (TLS SNI), via Suricata
-- **New destinations** the device has never contacted before (an early sign of malware or a leak)
 - **DNS tunnelling:** 100+ random-looking look-ups under one domain in an hour (malware hiding stolen data or commands inside DNS) raises an alert
+
+SecBox does **not** keep a per-device list of "new destinations never seen before" — that would mean storing a permanent browsing history, which data minimisation (below) deliberately avoids.
 
 ```bash
 sudo secbox traffic             # all devices: upload, download, peak hour, lookups, blocks, IPS events
-sudo secbox traffic laptop 168  # one device, last 7 days
+sudo secbox traffic laptop 336  # one device: byte totals go back up to the baseline window (14 days);
+                                # lookups/SNI/IPS detail only for the activity-log window (default 1 day)
 ```
 
 ### What it stops
@@ -298,7 +302,7 @@ sudo secbox traffic laptop 168  # one device, last 7 days
 |---|---|
 | **Malware, phishing, ads, trackers, telemetry** | Blocked at DNS by StevenBlack, hagezi Pro and hagezi Threat-Intelligence feeds, plus the built-in telemetry lists of Windows, Apple, Samsung, Xiaomi, Amazon, TikTok, LG/Roku TVs and more. Strict mode blocks about 425,000 domains. `secbox privacy max` is more aggressive. |
 | **Intrusion prevention** (Suricata, inline) | Every packet to and from your devices is checked against tens of thousands of Emerging Threats signatures. Malware command-and-control, botnets, compromised hosts, phishing, crypto-miners and exploit kits are **blocked**; everything else raises an alert. It's fail-open, so if the engine restarts your internet keeps working. Signatures come from **Emerging Threats Open plus abuse.ch** (Feodo Tracker C2 — blocked — SSL/JA3 blacklists) **and community feeds** for the widest free coverage; see "Threat intelligence" below. |
-| **Upload anomaly guard** | Each device's hourly upload is compared with your limit (default 500 MB/hour) and with 8× its own 7-day average, and you get a phone alert. With `AUTO_QUARANTINE yes` the device is also cut off. |
+| **Upload anomaly guard** | Each device's hourly upload is compared with your limit (default 500 MB/hour) and with 8× its own hourly average over the baseline window (default 14 days, `UPLOAD_BASELINE_DAYS`), and you get a phone alert. With `AUTO_QUARANTINE yes` the device is also cut off. |
 | **Quarantine** | `sudo secbox quarantine <device>` cuts all its internet traffic instantly, including open connections. Release it with `secbox release <device>`. |
 | **No hidden lookups** | Plain DNS, DNS-over-TLS and DNS-over-HTTPS (DoH) to public resolvers are all blocked, on any port (which also stops DNS on alternate ports such as 5353). DoH provider names (`cloudflare-dns.com`, `dns.google`, `dns.quad9.net`, NextDNS, AdGuard, Avast's `dns.avastdns.com` and others) are refused at DNS. Their real addresses are looked up daily over encrypted DNS and blocked too, and the intrusion prevention drops any encrypted connection that **names** one of them (TLS or QUIC server name), whatever address it goes to. So nothing can sneak around the filter by name, by address, or with addresses built into the app. Firefox's automatic DoH and iCloud Private Relay are told to stand down. A device that tries is named in a "bypassing SecBox DNS" alert. |
 | **DNS-rebinding protection** | Answers that point at private, loopback or `0.0.0.0` addresses are stripped, so a malicious website can't use DNS to reach services on your devices or the gateway. |
@@ -316,6 +320,7 @@ sudo secbox privacy max                 # most aggressive tracker blocking
 sudo secbox allow example.com           # unblock a site wrongly blocked
 sudo secbox block example.com           # block a site on all devices
 sudo secbox set DATA_RETENTION_DAYS 1   # keep activity logs 1 day, then auto-delete (1-90)
+sudo secbox set UPLOAD_BASELINE_DAYS 14 # days of per-device byte totals (no destinations) for the upload baseline
 sudo secbox set DNS_LOGGING no          # stop recording which sites devices visit at all
 sudo secbox forget <device>             # delete one device's stored activity now
 sudo secbox purge-logs                  # wipe all connection/DNS logs now
@@ -329,12 +334,13 @@ SecBox is built to **keep as little about your activity as possible**. It never 
 |---|---|---|
 | Connection / TLS server-name log (`eve.json`) | **1 day**, then deleted | which servers each device connected to |
 | DNS query log (in the system journal) | **1 day** (journal capped) | which domains each device looked up |
-| Per-device byte counts (`traffic/*.csv`) | 1 day | upload/download totals per hour — no destinations |
+| Per-device byte counts (`traffic/*.csv`) | **14 days** (`UPLOAD_BASELINE_DAYS`) | upload/download totals per hour — **no destinations**; used only for the upload-anomaly baseline |
 | Essential Eight **audit log** (who logged in, admin actions) | its own retention | security events — **no browsing data** |
 
-- The window is one setting: `sudo secbox set DATA_RETENTION_DAYS <1-90>` (default **1**). Shorter is more private; longer helps investigate an incident.
-- Everything is stored **only on your own server**, readable only by root, and **deleted automatically** once past the window (enforced hourly, not just by log rotation).
-- SecBox no longer keeps a permanent list of sites a device has visited.
+- The main window is one setting: `sudo secbox set DATA_RETENTION_DAYS <1-90>` (default **1**). Shorter is more private; longer helps investigate an incident. It governs the connection, DNS and TLS-server-name logs above.
+- The per-device byte counts are kept separately for `UPLOAD_BASELINE_DAYS` (default **14**) because the upload-anomaly guard needs a few days of history to spot an abnormal hour. They hold only hourly upload/download totals — **no destinations, no domains** — so keeping them longer reveals nothing about browsing. Set it with `sudo secbox set UPLOAD_BASELINE_DAYS <1-90>`.
+- Everything is stored **only on your own server**, readable only by root, and **deleted automatically** once past its window (enforced hourly, not just by log rotation).
+- SecBox keeps **no** permanent list of sites a device has visited, and does **not** track "new destinations" per device.
 - Wipe on demand: `sudo secbox forget <device>` (or `--all`), and `sudo secbox purge-logs` (`--all` also clears the system journal). Removing a device deletes its stored activity automatically.
 - Most private of all: `sudo secbox set DNS_LOGGING no` — SecBox then never records which sites a device visits (bypass *blocking* still works; the "services contacted" report and DNS-tunnelling/hidden-lookup detection switch off).
 
@@ -514,21 +520,30 @@ Assessment data is kept in `/var/lib/secbox/e8/` (root-only) and included in not
 
 ### 10.3 Paid "gap assessment" for clients (`sudo secbox gap`)
 
-A separate, paid path for **assessing someone else's business**. A client you've invoiced scans a QR code, answers the Essential Eight questions on their phone, and you review the answers and issue a **signed, professional report** — all on your own gateway, nothing through a third party. It's deliberately kept apart from the gateway's own assessment and from the VPN devices you run.
+A separate, paid path for **assessing someone else's business**. A client you've invoiced scans a QR code, answers the Essential Eight questions on their phone, and you review the answers and issue a **signed, professional report** — all on your own gateway. By default **nothing about a client leaves the gateway**: answers, evidence and reports stay on the server, and no email is sent. Emailing drafts or finished reports (via Resend) happens only if you deliberately turn it on with `GAP_EMAIL on` and run `gap send`; do that and those emails do pass through Resend, a third party. It's deliberately kept apart from the gateway's own assessment and from the VPN devices you run.
 
 **How it works**
-1. **Record payment, create the client.** `sudo secbox gap add acme --invoice INV-1007 --email owner@acme.example`. Only the client name, invoice number, date and email are stored — never card or bank details. (A future online-payment hook can call the same internal step; no public endpoint is built.)
+1. **Take payment, then create the client.** Set your payment link once with `sudo secbox set GAP_PAY_URL https://buy.stripe.com/…`, and `sudo secbox gap pay` prints it to send a prospective client. Once Stripe (or your provider) shows the payment, record it on the gateway: `sudo secbox gap add acme --invoice INV-1007 --email owner@acme.example`. Only the client name, invoice/payment reference, date and email are stored — never card or bank details. The gateway exposes **no public endpoint**: you confirm the payment in Stripe, then run `gap add` (a future reconciler can call the same internal step).
 2. **Give them the QR code.** `add` issues a **time-limited** WireGuard profile (default 14 days, `GAP_VALID_DAYS`) shown as a QR code and PNG, plus a printable instruction sheet in your home folder. Re-show any time with `sudo secbox gap qr acme`.
 3. **They fill in the form.** That profile can reach **only the assessment form** on the gateway's VPN address — no internet, no other devices, no other clients, no SSH, no DNS. The form is mobile-friendly, plain-English, saves and resumes, and lets them attach a screenshot as evidence (images only, re-encoded on the server to strip hidden data). A per-client secret token in the link is a second layer. You're alerted when they first open it, and when they submit; the profile is **revoked automatically** on submit or expiry.
 4. **You review.** `sudo secbox gap review acme`. Mark each item's **evidence level** — `verified` (you saw proof — requires a note or an attached screenshot), `client-reported`, or `not-assessed` — with `sudo secbox gap mark acme <business|device:NAME> <qid> verified "what you checked"`. Adjust any answer after talking to them with `sudo secbox gap adjust ...` (the change is recorded). Client-reported items are **never** presented as verified.
-5. **Issue the report.** `sudo secbox gap finalise acme` renders a numbered, signed **PDF** (with a detached signature and SHA-256), locks it read-only, and records it in an append-only ledger. `sudo secbox gap send acme` emails it to the client (Resend) — only when you run it. On submit, a **draft** is emailed to your admin address at high priority for human-in-the-loop review first.
+5. **Issue the report.** `sudo secbox gap finalise acme` renders a numbered, signed **PDF** (with a detached signature and SHA-256), locks it read-only, and records it in an append-only ledger. Email is **opt-in**: with `GAP_EMAIL on`, a high-priority **draft** is emailed to your admin address on submit for human-in-the-loop review, and `sudo secbox gap send acme` emails the finished report to the client — both via Resend, and only when you've enabled it. With `GAP_EMAIL off` (the default) nothing is emailed; you hand the report over yourself (e.g. print, or the PDF files).
 
 **The report is built to be defensible.** Every finding traces to the client's own answer (the evidence), its evidence level, and the specific **ACSC Essential Eight Maturity Model (November 2023), Maturity Level One** requirement — quoted **verbatim** from the published model (the model assigns no per-requirement IDs, so the strategy is cited and the requirement quoted; nothing is invented). It carries a method-and-scope note, a prioritised fix plan, an assessor statement (your name, qualifications, dates, "valid as at", recommended reassessment within 12 months, and disclosure that you also offer remediation), a full traceability appendix (requirement → question → answer → evidence level → result), and a document-control block with a unique ID (e.g. `SBX-2026-0001`) and version in **every page footer**. It states plainly that it is a self-assessment reviewed by a consultant — **not an audit or certification**; formal certification needs an independent assessor.
 
-**Verify any report** (anyone, offline): keep the three files issued together and run `sha256sum -c <file>.pdf.sha256` and the OpenSSL signature check printed in the report, or `sudo secbox gap verify <file>.pdf` on the gateway. Changing a single byte makes verification fail. Finalised reports are read-only; corrections create a **new version** with a change log, and old versions are kept.
+**Automatic client creation on payment (Stripe).** Instead of running `gap add` by hand, let the gateway create the client the moment a payment lands:
+1. Set your payment link: `sudo secbox set GAP_PAY_URL https://buy.stripe.com/…`.
+2. Store a Stripe **restricted, read-only** secret key: `sudo secbox gap stripe-key` (it's read from the prompt, stored root-only in `/etc/secbox/stripe.key`, never in your shell history). A restricted key that can only *read* Checkout Sessions and Payment Links is enough — don't use your full secret key.
+3. That's it. A timer polls Stripe every **60 seconds** (`secbox gap poll` runs it by hand). The gateway makes only **outbound** calls to Stripe — it opens **no public endpoint**. When a payment on your link completes, SecBox creates the client automatically (name from the Stripe customer, payment reference as the invoice), sends you a phone alert, and — if `GAP_EMAIL on` — **emails the client** straight away: payment received, where they are in the process, and how to start (their WireGuard profile, a QR, the one-page instructions and the form link).
+   - To email clients at their own addresses you must verify a domain in Resend and set `sudo secbox set RESEND_FROM you@yourdomain`. The default sandbox sender only reaches your own account address, so client emails will bounce until you do. With `GAP_EMAIL off`, no client email is sent and the alert simply reminds you to hand over the QR.
+   - A Stripe **Payment Link** has no callback, so "as soon as paid" means within about a minute (the poll interval), with no inbound exposure — the secure trade-off for a hardened gateway.
+
+**Verify any report** (anyone, offline): keep the three files issued together and run `sha256sum -c <file>.pdf.sha256` and the OpenSSL signature check printed in the report, or `sudo secbox gap verify <file>.pdf` on the gateway. Changing a single byte makes verification fail. Every report prints the signing key's **fingerprint** (in "How to verify" and document control); export the public key with `sudo secbox gap pubkey > report-sign.pub` and publish it so recipients can check it — set `GAP_VERIFY_URL` to that page and the report tells readers where to find the key. Finalised reports are read-only; corrections create a **new version** with a change log, and old versions are kept.
 
 | Command | Does |
 |---|---|
+| `gap pay` | Show the payment link to send a client (set with `GAP_PAY_URL`) |
+| `gap stripe-key` / `gap poll` | Store the Stripe read-only key / check Stripe now (auto every 60s) |
 | `gap add <client> --invoice <n> --email <addr> [--valid-days N]` | Create a paid client, issue the QR |
 | `gap list` / `gap qr <client>` | List clients / re-show a client's QR, link and sheet |
 | `gap review <client>` | Show answers and evidence levels |
@@ -536,9 +551,10 @@ A separate, paid path for **assessing someone else's business**. A client you've
 | `gap adjust <client> <target> <qid> <yes\|no\|unsure\|na>` | Change an answer (recorded) |
 | `gap finalise <client>` / `gap send <client>` | Sign & lock the PDF / email it to the client |
 | `gap verify <file.pdf>` | Check a report's signature |
+| `gap pubkey` | Export the report-signing public key (publish it so recipients can verify) |
 | `gap keep <client> yes` / `gap delete <client>` | Keep answers past retention / erase a client now |
 
-**Security & privacy.** The form runs **unprivileged** (`secbox-gap`) under strict systemd sandboxing, bound only to the VPN interface, with CSRF protection, strict security headers, output escaping, and request-size and rate limits; it never touches WireGuard or the firewall. Each client's data lives in its own root-and-service-only folder; one client can never see another. A client's answers are deleted **90 days** after their report (`GAP_RETENTION_DAYS`, configurable; `gap keep` opts out) — the signed report and ledger are retained. Everything stays on your gateway. The signed PDF needs WeasyPrint and Pillow, installed by the installer and used only on your side, off the client-facing path.
+**Security & privacy.** The form runs **unprivileged** (`secbox-gap`) under strict systemd sandboxing, bound only to the VPN interface, with CSRF protection, strict security headers, output escaping, and request-size and rate limits; it never touches WireGuard or the firewall. Each client's data lives in its own root-and-service-only folder; one client can never see another. A client's answers are deleted **90 days** after their report (`GAP_RETENTION_DAYS`, configurable; `gap keep` opts out) — the signed report and ledger are retained. **Everything stays on your gateway unless you set `GAP_EMAIL on`** (default `off`), which is the only thing that sends client drafts or reports off the server (via Resend). The signed PDF needs WeasyPrint and Pillow, installed by the installer and used only on your side, off the client-facing path.
 
 Assessment data is kept in `/var/lib/secbox-gap/<client>/` (root and the sandboxed form user only).
 
@@ -604,6 +620,7 @@ Threat signatures (Suricata) and blocklists update weekly. The automatic schedul
 | Hourly | Upload & leak monitor, intrusion-prevention alert scan |
 | Daily, about 5 am Brisbane | File integrity (AIDE), sealed-journal verification, encrypted backup, patch window and OS-support checks, inactive admins, **daily report** |
 | Weekly, Monday about 2 am Brisbane | Blocklist refresh, threat-signature update, Lynis audit, **backup restore test**, **Essential Eight gateway report**, debsums program check |
+| Weekly, with the weekly job | **Vulnerability scan** (phone alert for new Critical/High; full report emailed; safe fixes applied if auto-fix is on) |
 | Daily | Automatic security patches; reboot at 3:30 am Brisbane only if needed |
 | Daily, with the daily report | Encrypted-DNS provider addresses refreshed; security updates near their deadline flagged |
 
@@ -628,7 +645,6 @@ sudo secbox ips sources          # the enabled intrusion-prevention rule sources
 - **A bad download can't break protection.** Each rule update is validated (`suricata -T`) before it goes live; if it fails, the previous ruleset is kept. If any source is unreachable, the last good copy of it is used.
 - **You're told if learning stops.** If the rules, blocklist or vulnerability data ever go stale (no refresh in 10 days — i.e. an update silently failed), the daily report flags it and sends a phone alert with the one-line fix.
 - Add your own rule sources with `BLOCKLIST_EXTRA`/`BLOCKLIST_URLS` (DNS) or `sudo suricata-update enable-source <name>` then `sudo secbox ips update`.
-| Weekly, with the weekly job | **Vulnerability scan** (phone alert for new Critical/High; full report emailed; safe fixes applied if auto-fix is on) |
 
 ### Vulnerability scan (`secbox vulnscan`)
 
@@ -952,7 +968,7 @@ All commands run as `sudo secbox <command>`.
 | `allow <domain>` / `block <domain>` | Never block / always block a domain |
 | `privacy standard\|strict\|max` | Tracker and telemetry blocking level |
 | `ips status\|alerts [hours]\|update\|ips\|ids\|off` | Intrusion prevention |
-| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `CT_LIMIT_PER_DEVICE`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SMTP_BLOCK`, `MODULE_LOCK`, `VULN_AUTOFIX`, `BACKUP_EMAIL`, `DATA_RETENTION_DAYS`, `RESEND_TO`, `RESEND_FROM` |
+| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `UPLOAD_BASELINE_DAYS`, `CT_LIMIT_PER_DEVICE`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SMTP_BLOCK`, `MODULE_LOCK`, `VULN_AUTOFIX`, `BACKUP_EMAIL`, `DATA_RETENTION_DAYS`, `GAP_EMAIL`, `GAP_VERIFY_URL`, `GAP_PAY_URL`, `RESEND_TO`, `RESEND_FROM` |
 | `forget <device>\|--all` | Delete stored activity for a device (or all devices) now |
 | `purge-logs [--all]` | Wipe all connection/DNS logs now (`--all` also wipes the system journal) |
 | `vulnscan run [--refresh]` | Scan this server (read-only); `--refresh` forces a new vulnerability-data download |
@@ -1030,7 +1046,8 @@ Set these in the SETTINGS block at the top of `secbox-install.sh`, or as environ
 | `CT_LIMIT_PER_DEVICE` | `4096` | Max open connections per device |
 | `DOH_BLOCK` | `yes` | Block DNS-filter bypass: DoH/DoT/DoQ provider names are refused at DNS and their addresses (fixed list + learned daily by `doh-refresh`) blocked; attempts are alerted per device |
 | `BACKUP_EMAIL` | `yes` | Email the encrypted backup weekly as an offsite copy (needs email set up) |
-| `DATA_RETENTION_DAYS` | `1` | Days of per-device activity logs (connections, DNS, byte counts) to keep before automatic deletion (1–90). Audit logs are separate. |
+| `DATA_RETENTION_DAYS` | `1` | Days of per-device activity logs (connection, DNS and TLS-server-name logs) to keep before automatic deletion (1–90). Audit logs are separate. |
+| `UPLOAD_BASELINE_DAYS` | `14` | Days of per-device hourly byte totals (upload/download only, **no destinations**) kept for the upload-anomaly baseline (1–90) |
 | `VULN_AUTOFIX` | `off` | `safe` = apply safe vulnerability fixes automatically (same as `vulnscan autofix on`). There is no mode for risky fixes. |
 | `RESEND_TO` / `RESEND_FROM` | *(empty)* / `onboarding@resend.dev` | Email reports: recipients (up to 5, comma-separated) and sender |
 | `DNS_LOGGING` | `yes` | Record which services each device contacts |
@@ -1038,6 +1055,10 @@ Set these in the SETTINGS block at the top of `secbox-install.sh`, or as environ
 | `MODULE_LOCK` | `yes` | Lock kernel module loading after boot |
 | `SMTP_BLOCK` | `yes` | Devices can't send mail directly on port 25 |
 | `LOCK_CLOUD_USERS` | `yes` | Disable unused default cloud logins |
+| `GAP_EMAIL` | `off` | `on` lets gap-assessment drafts/reports be emailed via Resend; `off` keeps all client data on the gateway |
+| `GAP_VERIFY_URL` | *(empty)* | Public URL where you publish the report-signing key; printed in reports so recipients can verify |
+| `GAP_PAY_URL` | *(empty)* | Payment link (e.g. Stripe) shown by `gap pay` to send a client before you create them |
+| `GAP_RETENTION_DAYS` | `90` | Days after a report before a client's answers/evidence are auto-deleted (the signed report and ledger are kept) |
 
 Live settings are kept in `/etc/secbox/secbox.env`. Change them with `sudo secbox set …` or the panel; re-running the installer keeps them.
 
@@ -1073,7 +1094,7 @@ SecBox ships with an end-to-end test suite that runs against a live server:
 ```bash
 sudo bash tests/run-e2e.sh
 ```
-It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **136 checks** through the tunnels and removes everything afterwards:
+It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **138 checks** through the tunnels and removes everything afterwards:
 
 - **VPN:** tunnel, exit IP, IPv6 inside the tunnel, pre-shared keys
 - **DNS:** filtering (ads, Windows telemetry, threat intel), DNSSEC, Firefox/iCloud canaries, DoH hostnames
@@ -1089,7 +1110,7 @@ It creates two **simulated devices**: network namespaces running real WireGuard 
 - **Hardening:** server DNS filtered, blocked modules, noexec everywhere, cron and compiler restrictions, disabled cloud login, console login alerts, sealed logs, module lock
 - **Essential Eight:** app control, apt still working, `su` restriction, last-login tracking, backup restore test, a **real MFA login** with a live authenticator code (wrong code refused, key alone refused), auto-revert
 - **Control panel:** the Essential Eight screens driven with scripted key presses (`tests/panel-e8-test.sh`)
-- **Gap assessment** (`tests/gap-e2e.sh`, 25 checks): gives a paid client a real tunnel and proves the profile reaches **only** the form (internet, DNS, SSH and other devices all blocked), a wrong token and bad CSRF are refused, two clients can't read each other, script tags / path traversal / oversized bodies / request floods are escaped or rejected, a non-image upload is refused, and the report finalises to a **signed, read-only PDF** that verifies — until one byte is changed — with a complete traceability appendix quoting the official ASD wording, and a client-reported item never renders as verified
+- **Gap assessment** (`tests/gap-e2e.sh`, 35 checks): gives a paid client a real tunnel and proves the profile reaches **only** the form (internet, DNS, SSH and other devices all blocked), a wrong token and bad CSRF are refused, two clients can't read each other, script tags / path traversal / oversized bodies / request floods are escaped or rejected, a non-image upload is refused, and the report finalises to a **signed, read-only PDF** that verifies — until one byte is changed — with a complete traceability appendix quoting the official ASD wording, a client-reported item never renders as verified, the signing-key fingerprint is exported (`gap pubkey`) and printed in the report, and `gap send` is refused while `GAP_EMAIL` is off (client data stays on the gateway)
 - **Vulnerability scan** (`tests/vulnscan-e2e.sh`, 88 checks): plants a world-writable file, a weakened kernel setting, a listening service, a SUID copy of `true` and a vulnerable test package (with a local "security" update), then checks each is detected, `--dry-run` changes nothing, a failed fix rolls back, `--all-safe` repairs everything that can be repaired, the re-scan is clean, SSH and the VPN still work, injected text in the vulnerability data can't run commands or markup, and reports reach a fake local email endpoint. It also runs **auto-fix** the way the weekly job does: safe fixes applied unattended, a risky SSH-permission fix left for the admin, alerts and email subject correct, a failing fix rolled back and auto-fix paused until resumed, and nothing changed while off. Phone alerts are kept in the log during the test, so none reach your phone. Uses fixture data only: nothing is downloaded or emailed. Its panel menu, including the auto-fix switch, is tested by `tests/panel-vulnscan-test.sh` (11 checks).
 
 ### Attack simulation

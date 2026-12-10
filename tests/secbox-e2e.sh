@@ -258,6 +258,15 @@ secbox forget testa >/dev/null 2>&1
 [[ ! -e /var/lib/secbox/traffic/testa.csv && ! -e /var/lib/secbox/traffic/testa.bypass-blocked ]] && ok "forget deletes a device's stored activity" || bad "forget"
 tn "forget needs a target"                          secbox forget
 t  "no permanent destination-history (.seen) files" sh -c "! ls /var/lib/secbox/traffic/*.seen >/dev/null 2>&1"
+# per-device byte totals (no destinations) are kept for the upload baseline window, independent of the 1-day log window
+secbox set UPLOAD_BASELINE_DAYS 14 >/dev/null 2>&1
+install -d -m 700 /var/lib/secbox/traffic
+awk 'BEGIN{t=systime(); for(i=100;i>0;i--) printf "%d,1000,2000\n", t-i*3600}' >/var/lib/secbox/traffic/testbase.csv
+secbox flowguard >/dev/null 2>&1 || true
+bn=$(wc -l </var/lib/secbox/traffic/testbase.csv 2>/dev/null || echo 0)
+(( bn >= 90 )) && ok "byte totals kept for the baseline window, not trimmed to the 1-day log window" || bad "upload baseline retention" "csv trimmed to $bn rows"
+rm -f /var/lib/secbox/traffic/testbase.csv
+tn "upload baseline rejects a silly value"          secbox set UPLOAD_BASELINE_DAYS 9999
 
 echo "== 15c. Threat intelligence (always-updating feeds)"
 t  "threatintel reports the feeds and ages"          sh -c "secbox threatintel | grep -q 'THREAT INTELLIGENCE'"

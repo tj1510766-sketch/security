@@ -121,6 +121,34 @@ secbox gap report $GA 2>/dev/null | grep -oE '<td><span class="badge ev-[a-z]+">
 # marking verified requires proof
 secbox gap mark $GA business b_mfa_email verified >/dev/null 2>&1 && bad "Verified needs a note or attachment" "allowed without proof" || ok "Verified needs a note or attachment"
 
+# client data stays on the gateway unless GAP_EMAIL is on: sending is refused while off
+gape_was=$(. /etc/secbox/secbox.env; echo "${GAP_EMAIL:-off}")
+secbox set GAP_EMAIL off >/dev/null 2>&1
+secbox gap send $GA >/dev/null 2>&1 && bad "gap send refused while GAP_EMAIL is off" "sent with email disabled" || ok "gap send refused while GAP_EMAIL is off (data stays on the gateway)"
+secbox set GAP_EMAIL "$gape_was" >/dev/null 2>&1
+# the report-signing public key can be exported for recipients to verify
+pk=$(secbox gap pubkey 2>/dev/null)
+grep -q 'BEGIN PUBLIC KEY' <<<"$pk" && ok "gap pubkey exports the report-signing public key" || bad "gap pubkey exports the public key"
+secbox gap pubkey 2>&1 >/dev/null | grep -qi 'fingerprint' && ok "gap pubkey prints the key fingerprint" || bad "gap pubkey prints the fingerprint"
+# the signing-key fingerprint appears in the report
+fpr=$(secbox gap pubkey 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | cut -c1-64)
+rptf=$(secbox gap report $GA 2>/dev/null)
+grep -q "$fpr" <<<"$rptf" && ok "report prints the signing-key fingerprint" || bad "report shows signing-key fingerprint"
+
+# payment link: configurable, shown by 'gap pay', rejects a non-https value
+payurl_was=$(. /etc/secbox/secbox.env; echo "${GAP_PAY_URL:-}")
+secbox set GAP_PAY_URL 'https://buy.stripe.com/test_e2e_ABC123' >/dev/null 2>&1
+secbox gap pay 2>/dev/null | grep -q 'https://buy.stripe.com/test_e2e_ABC123' && ok "gap pay shows the configured payment link" || bad "gap pay shows the link"
+secbox set GAP_PAY_URL 'ftp://nope' >/dev/null 2>&1 && bad "GAP_PAY_URL rejects a non-https value" "accepted ftp://" || ok "GAP_PAY_URL rejects a non-https value"
+secbox set GAP_PAY_URL "$payurl_was" >/dev/null 2>&1
+
+# Stripe auto-create: poll is a safe no-op without a key; a malformed key is rejected (never hits Stripe during tests)
+keybak=""; [[ -f /etc/secbox/stripe.key ]] && { keybak=$(mktemp); mv /etc/secbox/stripe.key "$keybak"; }
+secbox gap poll --quiet >/dev/null 2>&1 && ok "gap poll is a safe no-op without a Stripe key" || bad "gap poll no-op without key"
+printf 'definitely-not-a-key' | secbox gap stripe-key >/dev/null 2>&1 && bad "gap stripe-key rejects a malformed key" "accepted junk" || ok "gap stripe-key rejects a malformed key"
+[[ ! -f /etc/secbox/stripe.key ]] && ok "a rejected key is not written to disk" || { bad "rejected key written"; rm -f /etc/secbox/stripe.key; }
+[[ -n $keybak ]] && mv "$keybak" /etc/secbox/stripe.key
+
 rm -f "$jar"
 echo
 if (( FAIL == 0 )); then echo "RESULT: $PASS passed, 0 failed"; else
