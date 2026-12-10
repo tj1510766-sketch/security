@@ -280,7 +280,7 @@ sudo secbox traffic laptop 168  # one device, last 7 days
 | **Intrusion prevention** (Suricata, inline) | Every packet to and from your devices is checked against tens of thousands of Emerging Threats signatures. Malware command-and-control, botnets, compromised hosts, phishing, crypto-miners and exploit kits are **blocked**; everything else raises an alert. It's fail-open, so if the engine restarts your internet keeps working. |
 | **Upload anomaly guard** | Each device's hourly upload is compared with your limit (default 500 MB/hour) and with 8× its own 7-day average, and you get a phone alert. With `AUTO_QUARANTINE yes` the device is also cut off. |
 | **Quarantine** | `sudo secbox quarantine <device>` cuts all its internet traffic instantly, including open connections. Release it with `secbox release <device>`. |
-| **No hidden lookups** | Plain DNS, DNS-over-TLS and DNS-over-HTTPS (DoH) to public resolvers are all blocked, on any port (which also stops DNS on alternate ports such as 5353). DoH provider names (`cloudflare-dns.com`, `dns.google`, `dns.quad9.net`, NextDNS, AdGuard and others) are refused at DNS, and their real addresses are looked up daily over encrypted DNS and blocked too, so a browser can't sneak around the filter by name *or* by address. Firefox's automatic DoH and iCloud Private Relay are told to stand down. A device that tries is named in a "bypassing SecBox DNS" alert. |
+| **No hidden lookups** | Plain DNS, DNS-over-TLS and DNS-over-HTTPS (DoH) to public resolvers are all blocked, on any port (which also stops DNS on alternate ports such as 5353). DoH provider names (`cloudflare-dns.com`, `dns.google`, `dns.quad9.net`, NextDNS, AdGuard, Avast's `dns.avastdns.com` and others) are refused at DNS. Their real addresses are looked up daily over encrypted DNS and blocked too, and the intrusion prevention drops any encrypted connection that **names** one of them (TLS or QUIC server name), whatever address it goes to. So nothing can sneak around the filter by name, by address, or with addresses built into the app. Firefox's automatic DoH and iCloud Private Relay are told to stand down. A device that tries is named in a "bypassing SecBox DNS" alert. |
 | **DNS-rebinding protection** | Answers that point at private, loopback or `0.0.0.0` addresses are stripped, so a malicious website can't use DNS to reach services on your devices or the gateway. |
 | **DNS-tunnelling alerts** | The hourly guard flags a device that makes many random-looking look-ups under one domain (a common way for malware to smuggle data out). With `AUTO_QUARANTINE yes` the device is cut off. |
 | **Connection cap per device** | One device can hold at most `CT_LIMIT_PER_DEVICE` (default 4096) open connections, so a hacked device can't fill the connection table and knock everyone else offline. |
@@ -304,6 +304,8 @@ Chrome, Edge, Brave and Firefox can send look-ups straight to Cloudflare or Goog
 |---|---|
 | Chrome / Edge / Brave | Settings → Privacy and security → Security → **Use secure DNS: Off** |
 | Firefox | Settings → Privacy & Security → DNS over HTTPS → **Off** (SecBox also signals this) |
+| **Avast / AVG antivirus** | Open Avast → Menu → Settings, find **Real Site** (under Protection or Privacy, depending on version) and turn it **off**. It resolves browser look-ups through `dns.avastdns.com`. SecBox blocks it either way; turning it off stops the retries. |
+| Avast / AVG Secure Browser | Settings → Privacy and security → Security → **Use secure DNS: Off** |
 | Windows 11 | Settings → Network → your connection → DNS server assignment → **Automatic**, encryption off |
 | Android "Private DNS" | Settings → Network → Private DNS → **Off** or Automatic (DoT is blocked either way) |
 
@@ -314,7 +316,14 @@ sudo secbox status            # "Encrypted-DNS bypass block: yes (N provider add
 sudo secbox traffic <device> 24   # a device's look-ups; few or none while it is busy = bypass
 ```
 - Attempts are logged and counted (`nft list ruleset | grep doh`).
-- The hourly guard alerts per device: **blocked** (tried and failed, usually a browser setting), **leaked** (the IPS saw DoH get through, e.g. a provider on a brand-new address; run `doh-refresh`), or **no look-ups** (a lot of traffic but no DNS through SecBox, e.g. a hard-coded resolver or a second VPN on the device). The same alerts are repeated at most every 6 hours, and summarised in the daily report as "DNS BYPASS (24h)".
+- The hourly guard alerts per device:
+  - **blocked**: it tried and failed, by address or by server name. Usually a browser or antivirus setting.
+  - **leaked**: the IPS saw a connection to a known provider get through, e.g. a brand-new address. Run `doh-refresh`.
+  - **hidden look-ups**: the device connected to 30+ server names in 6 hours but looked up fewer than 30% of them through SecBox. Something on it is resolving names privately with a service SecBox doesn't know yet. This is how Avast's secure DNS was found: 13 of 140 names.
+  - **no look-ups**: a lot of traffic but almost no DNS through SecBox, e.g. a hard-coded resolver or a second VPN on the device.
+
+  Tune the hidden look-ups check with `DNS_HIDDEN_MIN_NAMES` and `DNS_HIDDEN_PCT` in `/etc/secbox/secbox.env`.
+- **A provider SecBox doesn't know yet?** Add its name to `/etc/secbox/doh-hosts.txt` (one per line), then `sudo secbox doh-refresh`. It is then refused at DNS, its addresses are learned, and the IPS blocks it by name. The same alerts are repeated at most every 6 hours, and summarised in the daily report as "DNS BYPASS (24h)".
 - To allow it again (not recommended): `sudo secbox set DOH_BLOCK no`.
 
 ### Honest limits of leak protection
@@ -484,7 +493,8 @@ Assessment data is kept in `/var/lib/secbox/e8/` (root-only) and included in not
 | **backup restore test FAILED** / **Backup: FAILED** | Backups aren't restorable | `sudo secbox backup`, then `sudo secbox backup-test` |
 | **system programs modified** | Installed programs differ from Ubuntu's originals (debsums) | Check whether you installed anything manually; otherwise treat as compromised |
 | **protected domain not blocked: …** (in the log / blocklist-update output) | A blocklist tried to block a name SecBox needs (Ubuntu updates, its DNS upstreams, rule and list sources, the phone-alert server). It was skipped on purpose, so a bad or poisoned list can't cut the server off. | Nothing. If a list keeps doing this, remove that source from `BLOCKLIST_EXTRA` |
-| **… is bypassing SecBox DNS** | A device tried encrypted DNS (DoH) to a public resolver (*blocked*), its encrypted DNS got through (*leaked*), or it sent lots of traffic with no look-ups through SecBox. Usually a browser's "secure DNS" setting. | Turn off "Use secure DNS" / "DNS over HTTPS" in that device's browser (Chrome/Edge: Settings → Privacy → Security; Firefox: Settings → Privacy → DNS over HTTPS = Off). `sudo secbox doh-refresh` blocks newly seen provider addresses. |
+| **… is bypassing SecBox DNS** | A device tried encrypted DNS (DoH) to a public resolver (*blocked*), its encrypted DNS got through (*leaked*), it resolves most names privately (*hidden look-ups*), or it sent lots of traffic with no look-ups through SecBox. Usually a browser's "secure DNS" setting or an antivirus feature such as Avast *Real Site*. | Turn off "Use secure DNS" / "DNS over HTTPS" in that device's browser (Chrome/Edge: Settings → Privacy → Security; Firefox: Settings → Privacy → DNS over HTTPS = Off). `sudo secbox doh-refresh` blocks newly seen provider addresses. |
+| **email reports FAILING** / **working again** | Resend refused or couldn't be reached / recovered | `sudo secbox email status`, `sudo secbox email test`. A refused key: create a new one and `sudo secbox email key` |
 | **encrypted-DNS block list changed** | The daily refresh learned new addresses for DoH providers and blocked them | Nothing |
 | **new vulnerabilities** | The weekly scan found new Critical or High findings on this server | `sudo secbox vulnscan report`, then fix: `sudo secbox vulnscan fix <id>` (add `--dry-run` first to see the change) |
 | **SECURITY UPDATES OVERDUE / DUE SOON** (daily report) | A pending security update is close to its deadline (48 h if exploited) | `sudo secbox vulnscan fix --all-safe` or `sudo secbox update` |
@@ -694,6 +704,9 @@ SecBox can email its reports through [Resend](https://resend.com), in addition t
 - the weekly Essential Eight gateway check
 - any report you export (`vulnscan report --export`, `e8-assess report --export`)
 - every vulnerability fix result, rollback and auto-fix pause
+- an **encrypted backup** every week (offsite copy; see section 13)
+
+**If email stops working**, you get one phone alert ("email reports FAILING"), one when it recovers, `sudo secbox email status` shows the last result, and the self-test shows a FAIL meanwhile. Reports still arrive as phone alerts.
 
 **The key** is stored only in `/etc/secbox/resend.key` (root-only). It is passed to `curl` without appearing on the command line or in logs. To rotate it, create a new key in Resend, run `sudo secbox email key` again, then delete the old key in Resend. Sends are logged as `email sent: …` or `email FAILED: …` (`journalctl -t secbox | grep email`).
 
@@ -707,6 +720,7 @@ SecBox can email its reports through [Resend](https://resend.com), in addition t
 |---|---|
 | **Whole server** | Vultr Auto Backups / Snapshots. Restore from the Vultr dashboard. *(This is your offsite copy for the Essential Eight.)* |
 | **SecBox config and keys** | An encrypted file in `/var/backups/secbox/` every day (AES-256, 14 kept, root-only), **restore-tested weekly** |
+| **Offsite copy by email** | Every week (with email set up) the newest encrypted backup is emailed to you. `sudo secbox backup --email` sends one now. The passphrase is **never** in the email: keep it somewhere else (password manager). Turn off: `sudo secbox set BACKUP_EMAIL no` |
 | **Download a copy** | `sudo secbox backup --export`, then `scp secadmin@IP:secbox-*.tar.gz.gpg .` |
 
 **Restore settings on the same server:** panel → Updates, QA & backups → Restore, or:
@@ -721,7 +735,7 @@ Restore is protected:
 - It validates the SSH config before restarting SSH.
 - It runs the self-test afterwards.
 
-**Restore onto a new server:**
+**Restore onto a new server** (from the emailed attachment or a downloaded copy):
 ```bash
 gpg -d secbox-*.tar.gz.gpg | sudo tar -C / -xzf -    # asks for your backup passphrase
 sudo bash secbox-install.sh                           # re-applies everything, keeps your keys
@@ -845,14 +859,15 @@ All commands run as `sudo secbox <command>`.
 | `allow <domain>` / `block <domain>` | Never block / always block a domain |
 | `privacy standard\|strict\|max` | Tracker and telemetry blocking level |
 | `ips status\|alerts [hours]\|update\|ips\|ids\|off` | Intrusion prevention |
-| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `CT_LIMIT_PER_DEVICE`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SMTP_BLOCK`, `MODULE_LOCK`, `VULN_AUTOFIX`, `RESEND_TO`, `RESEND_FROM` |
+| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `CT_LIMIT_PER_DEVICE`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SMTP_BLOCK`, `MODULE_LOCK`, `VULN_AUTOFIX`, `BACKUP_EMAIL`, `RESEND_TO`, `RESEND_FROM` |
 | `vulnscan run [--refresh]` | Scan this server (read-only); `--refresh` forces a new vulnerability-data download |
 | `vulnscan report [--export]` / `vulnscan list` / `vulnscan history` | Read the findings; export A4 HTML + text to your home folder (and email); one line per finding; past scans |
 | `vulnscan fix <id>` / `--all-safe` / `--severity S` `[--dry-run]` | Fix with QA and automatic rollback (see section 12) |
 | `vulnscan confirm [fix-id]` | Keep a risky fix (otherwise it undoes itself after 10 minutes) |
 | `vulnscan autofix on\|off\|status` | Automatic safe fixes after each weekly scan |
 | `vulnscan keys [approve SHA256:… [--from LIST]\|remove SHA256:…]` | SSH keys the scan recognises |
-| `email status\|key\|test` | Email reports through Resend: show state, store the API key (hidden), send a test |
+| `email status\|key\|test` | Email reports through Resend: show state and last result, store the API key (hidden), send a test |
+| `backup --email` | Email the newest encrypted backup now (offsite copy) |
 | `doh-refresh` | Re-learn encrypted-DNS provider addresses and block them (runs daily) |
 
 **Data flow**
@@ -919,6 +934,7 @@ Set these in the SETTINGS block at the top of `secbox-install.sh`, or as environ
 | `AUTO_QUARANTINE` | `no` | Cut off a device automatically on suspicious upload or DNS tunnelling |
 | `CT_LIMIT_PER_DEVICE` | `4096` | Max open connections per device |
 | `DOH_BLOCK` | `yes` | Block DNS-filter bypass: DoH/DoT/DoQ provider names are refused at DNS and their addresses (fixed list + learned daily by `doh-refresh`) blocked; attempts are alerted per device |
+| `BACKUP_EMAIL` | `yes` | Email the encrypted backup weekly as an offsite copy (needs email set up) |
 | `VULN_AUTOFIX` | `off` | `safe` = apply safe vulnerability fixes automatically (same as `vulnscan autofix on`). There is no mode for risky fixes. |
 | `RESEND_TO` / `RESEND_FROM` | *(empty)* / `onboarding@resend.dev` | Email reports: recipients (up to 5, comma-separated) and sender |
 | `DNS_LOGGING` | `yes` | Record which services each device contacts |
@@ -961,7 +977,7 @@ SecBox ships with an end-to-end test suite that runs against a live server:
 ```bash
 sudo bash tests/run-e2e.sh
 ```
-It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **118 checks** through the tunnels and removes everything afterwards:
+It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **125 checks** through the tunnels and removes everything afterwards:
 
 - **VPN:** tunnel, exit IP, IPv6 inside the tunnel, pre-shared keys
 - **DNS:** filtering (ads, Windows telemetry, threat intel), DNSSEC, Firefox/iCloud canaries, DoH hostnames
@@ -977,7 +993,7 @@ It creates two **simulated devices**: network namespaces running real WireGuard 
 - **Hardening:** server DNS filtered, blocked modules, noexec everywhere, cron and compiler restrictions, disabled cloud login, console login alerts, sealed logs, module lock
 - **Essential Eight:** app control, apt still working, `su` restriction, last-login tracking, backup restore test, a **real MFA login** with a live authenticator code (wrong code refused, key alone refused), auto-revert
 - **Control panel:** the Essential Eight screens driven with scripted key presses (`tests/panel-e8-test.sh`)
-- **Vulnerability scan** (`tests/vulnscan-e2e.sh`, 83 checks): plants a world-writable file, a weakened kernel setting, a listening service, a SUID copy of `true` and a vulnerable test package (with a local "security" update), then checks each is detected, `--dry-run` changes nothing, a failed fix rolls back, `--all-safe` repairs everything that can be repaired, the re-scan is clean, SSH and the VPN still work, injected text in the vulnerability data can't run commands or markup, and reports reach a fake local email endpoint. It also runs **auto-fix** the way the weekly job does: safe fixes applied unattended, a risky SSH-permission fix left for the admin, alerts and email subject correct, a failing fix rolled back and auto-fix paused until resumed, and nothing changed while off. Phone alerts are kept in the log during the test, so none reach your phone. Uses fixture data only: nothing is downloaded or emailed. Its panel menu, including the auto-fix switch, is tested by `tests/panel-vulnscan-test.sh` (11 checks).
+- **Vulnerability scan** (`tests/vulnscan-e2e.sh`, 88 checks): plants a world-writable file, a weakened kernel setting, a listening service, a SUID copy of `true` and a vulnerable test package (with a local "security" update), then checks each is detected, `--dry-run` changes nothing, a failed fix rolls back, `--all-safe` repairs everything that can be repaired, the re-scan is clean, SSH and the VPN still work, injected text in the vulnerability data can't run commands or markup, and reports reach a fake local email endpoint. It also runs **auto-fix** the way the weekly job does: safe fixes applied unattended, a risky SSH-permission fix left for the admin, alerts and email subject correct, a failing fix rolled back and auto-fix paused until resumed, and nothing changed while off. Phone alerts are kept in the log during the test, so none reach your phone. Uses fixture data only: nothing is downloaded or emailed. Its panel menu, including the auto-fix switch, is tested by `tests/panel-vulnscan-test.sh` (11 checks).
 
 ### Attack simulation
 
@@ -1022,6 +1038,8 @@ Conventions:
 - Every new protection gets a self-test line and an end-to-end test.
 - Self-test comparisons use only the `[FAIL]` check lines (`st_fails`/`st_new_fails`), never the summary line, and re-test a newly failing check once before calling it broken.
 - Firewall fingerprints use `nft -s` (no counters), so traffic never looks like tampering.
+- Commands that take only flags call `opts_only "<allowed>" "$@"` first, so a typo (`--quite`) is an error, not silently ignored.
+- New DoH providers go in `DOH_ZONES` (and `DOH_IP_HOSTS` if they publish addresses): DNS refusal, learned addresses and IPS server-name rules (`/etc/suricata/secbox-doh.rules`, sid 9200001+, priority 3) all come from that list.
 
 ### Ubuntu version notes
 Ubuntu 25.10+ differs from 24.04 in ways the installer handles automatically:

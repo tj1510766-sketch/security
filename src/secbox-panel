@@ -689,9 +689,11 @@ menu_qa() {
       backup   "Make an encrypted backup now" \
       backups  "List backups" \
       export   "Copy latest backup to my home folder (for download)" \
+      emailbk  "Email an encrypted backup now (offsite copy; also weekly)" \
       restore  "Restore settings from a backup" \
       back     "<- Back") || return
     case $c in
+      emailbk) show_cmd "Email encrypted backup" "$SB" backup --email ;;
       selftest) show_cmd "QA self-test" "$SB" selftest ;;
       update)   run_term "$SB" update ;;
       backup)   show_cmd "Backup" "$SB" backup ;;

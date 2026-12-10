@@ -240,7 +240,7 @@ gpg --batch --quiet --yes --pinentry-mode loopback --passphrase-file /etc/secbox
 out=$(secbox restore "$evil/e1.gpg" --yes 2>&1 || true)
 [[ ! -e /etc/sudoers.d/sbx-evil ]] && ok "tampered backup cannot drop files outside SecBox's own settings (sudoers.d)" \
   || { bad "restore limited to SecBox paths" "wrote /etc/sudoers.d/sbx-evil"; rm -f /etc/sudoers.d/sbx-evil; }
-rm -rf "$evil/etc"; mkdir -p "$evil/etc/secbox"; ln -s /root "$evil/etc/secbox/sbx-link"
+rm -rf "${evil:?}/etc"; mkdir -p "$evil/etc/secbox"; ln -s /root "$evil/etc/secbox/sbx-link"
 tar -C "$evil" -czf "$evil/b.tgz" etc
 gpg --batch --quiet --yes --pinentry-mode loopback --passphrase-file /etc/secbox/backup.key -c -o "$evil/e2.gpg" "$evil/b.tgz"
 out=$(secbox restore "$evil/e2.gpg" --yes 2>&1 || true)

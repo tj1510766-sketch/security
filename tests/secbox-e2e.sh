@@ -72,6 +72,22 @@ dohq() { $1 curl -sS -o /dev/null --max-time 6 -H 'accept: application/dns-json'
 [[ -n $cf ]] && ok "cloudflare-dns.com address known to SecBox ($cf)" || bad "cloudflare-dns.com address learned" "run: secbox doh-refresh"
 tn "browser DoH to cloudflare-dns.com ($cf) blocked"   dohq "$A" "$cf"
 t  "device falls back to SecBox DNS"                   sh -c "$A dig +time=3 +tries=1 @${WG_NET4_PREFIX}.1 example.com A | grep -q 'status: NOERROR'"
+[[ $(rcode "$A" dns.avastdns.com) == NXDOMAIN ]] && ok "antivirus DoH name refused (Avast: dns.avastdns.com)" || bad "Avast DoH name refused"
+# Avast builds its DoH addresses into the app, so the IPS must block by server name whatever
+# the address. Send that name to an ordinary web server's address (example.com): blocked = no reply.
+EXIP=$(dig +short example.com A | grep -m1 -E '^[0-9.]+$')
+sni_rc() { $A curl -sk -o /dev/null --max-time 8 --resolve "$1:443:$EXIP" "https://$1/" >/dev/null 2>&1; echo $?; }
+if [[ -n $EXIP && $IPS_MODE == ips ]]; then
+  [[ $(sni_rc dns.avastdns.com) == 28 ]] && ok "DoH by server name blocked at an unlisted address (IPS drops dns.avastdns.com)" || bad "IPS server-name block" "connection was answered"
+  [[ $(sni_rc www.example.com) != 28 ]] && ok "control: ordinary server name to the same address works" || bad "control connection" "timed out"
+  # hidden lookups: 35 server names the device never asked SecBox for -> flowguard must say so
+  rm -f /var/lib/secbox/traffic/testa.bypass-hidden; since=$(date '+%F %T')
+  for i in $(seq 1 35); do $A curl -sk -o /dev/null --max-time 4 --resolve "sbx-hidden-$i.example.com:443:$EXIP" "https://sbx-hidden-$i.example.com/" >/dev/null 2>&1; done
+  sleep 3; secbox flowguard >/dev/null 2>&1
+  journalctl -t secbox --since "$since" -o cat | grep -q 'dns bypass: testa connected to [0-9]* server names .* looked up only' \
+    && ok "alert when a device resolves names privately (hidden lookups, e.g. antivirus secure DNS)" || bad "hidden-lookups alert"
+  rm -f /var/lib/secbox/traffic/testa.bypass-hidden
+fi
 
 echo "== 4. Isolation and cloud-internal protection"
 tn "testa cannot reach testb (device isolation)"       $A ping -c2 -W1 "$IPB"
@@ -224,6 +240,10 @@ if [[ ${MODULE_LOCK:-no} == yes && $(sysctl -n kernel.modules_disabled) == 1 ]];
 else
   echo "  [info] kernel module lock applies after reboot (MODULE_LOCK=${MODULE_LOCK:-no}, now: $(sysctl -n kernel.modules_disabled))"
 fi
+
+tn "commands reject a mistyped option (selftest --quite)" secbox selftest --quite
+tn "commands reject extra arguments (health --quiet x)"   secbox health --quiet x
+tn "backup rejects an unknown option"                     secbox backup --everything
 
 echo "== 16. ACSC Essential Eight"
 for m in /tmp /var/tmp /home; do

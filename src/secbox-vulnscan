@@ -259,7 +259,6 @@ def oval_scan(pkgs, rejected):
         fh = bz2.open(feed_path("cve"))
         for _, el in ET.iterparse(fh):
             t = el.tag.split("}")[-1]
-            parent_kind = None
             if t == "definition":
                 defs.append(el)
                 continue
@@ -431,7 +430,7 @@ def check_packages(F, ctx):
             unfixed[sev].append(v)
             continue
         ev = [f"{ids} — Ubuntu priority: {v['priority']}" + (" — ON CISA'S KNOWN-EXPLOITED LIST" if is_kev else "")]
-        avail, waiting = True, []
+        avail = True
         for n, inst, fx in fixed_pk:
             c = cands.get(n)
             ok = c is not None and vcmp(c[0], fx) >= 0
@@ -776,7 +775,7 @@ def check_accounts(F, ctx):
                              f"The account '{p.pw_name}' has user number 0, which gives it full control like 'root'.",
                              "A hidden second root account is a classic way intruders keep access.",
                              [f"/etc/passwd: {p.pw_name}:x:0:..."],
-                             [f"If you did not create it, treat the server as compromised: sudo secbox events, then rebuild from backup.",
+                             ["If you did not create it, treat the server as compromised: sudo secbox events, then rebuild from backup.",
                               f"Remove it: sudo userdel {p.pw_name}  (never automatic)"], None, "accounts"))
     for line in read("/etc/shadow").splitlines():
         c = line.split(":")
@@ -1355,7 +1354,7 @@ def main(argv):
         print(summary_line(res))
         return 0
     if cmd == "report":
-        fmt, which, out = "text", -1, None
+        fmt, out = "text", None
         i = 0
         while i < len(args):
             a = args[i]

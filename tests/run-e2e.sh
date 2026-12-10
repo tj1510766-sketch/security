@@ -9,7 +9,7 @@
 # the end; the temporary firewall rule is removed by regenerating the firewall.
 # Briefly toggles 'ssh-vpn-only' (auto-reverts) and quarantine for testa.
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 [[ $EUID -eq 0 ]] || { echo "run as root"; exit 1; }
 for d in testa testb; do
   [[ -f /etc/secbox/clients/$d.conf ]] && { echo "device '$d' already exists; remove it first"; exit 1; }

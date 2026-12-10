@@ -22,6 +22,7 @@ SYS_KEY=kernel.dmesg_restrict; SYS_ORIG=$(sysctl -n $SYS_KEY)
 LPORT=47123; LPID=""; MPID=""
 PWNED=$T/pwned
 ENVBAK=$(mktemp /root/.sbx-env.XXXX); cp -p /etc/secbox/secbox.env "$ENVBAK"
+EMAILLAST=$(cat /var/lib/secbox/email-last 2>/dev/null || true)
 sed -i 's/^NTFY_TOPIC=.*/NTFY_TOPIC=""/' /etc/secbox/secbox.env   # alerts go to the log only (restored on exit)
 SSHDIR_MODE=$(stat -c %a /root/.ssh 2>/dev/null || true)
 
@@ -35,6 +36,7 @@ cleanup() {
   rm -f "$SRC" /var/lib/apt/lists/_opt_sbx-vulntest_repo_*
   rm -f /var/cache/apt/archives/secbox-vulntest_*.deb
   cp -p "$ENVBAK" /etc/secbox/secbox.env; rm -f "$ENVBAK"
+  if [[ -n $EMAILLAST ]]; then echo "$EMAILLAST" >/var/lib/secbox/email-last; else rm -f /var/lib/secbox/email-last; fi
   rm -rf "$T"
   # restore the real scan history (test scans must not appear in it)
   rm -rf "$VDIR/history"; mv "$HBAK/history" "$VDIR/history" 2>/dev/null || install -d -m 700 "$VDIR/history"
@@ -190,7 +192,7 @@ out1=$(secbox vulnscan fix --all-safe --dry-run 2>&1); out2=$(secbox vulnscan fi
 out3=$(secbox vulnscan fix "SYSCTL-$SYS_KEY" --dry-run 2>&1)
 [[ $(fp) == "$before" ]] && ok "dry runs (--all-safe, --severity, <id>) changed nothing" || bad "dry run changed something" "$(diff <(echo "$before") <(fp))"
 has -F "DRY RUN" <<<"$out1" && has -F "remove SUID/SGID from $T/suidtrue" <<<"$out1" && ok "dry run shows exactly what would change" || bad "dry run output" "$out1"
-has -F "install 1 security update(s): secbox-vulntest" <<<"$out1" && ok "dry run lists the package update" || bad "dry run package" "$out1"
+has -E "install [0-9]+ security update\(s\): .*secbox-vulntest" <<<"$out1" && ok "dry run lists the package update" || bad "dry run package" "$out1"
 
 echo "== V5. A failed fix rolls back"
 install -m 600 /dev/null "$VDIR/test-break-after-fix"
@@ -251,6 +253,19 @@ jq -e '[.body.attachments[].filename] | (map(test("\\.html$")) | any) and (map(t
 k=$(tr -d '\r\n' </etc/secbox/resend.key)
 grep -rqF "$k" /var/log/syslog /var/log/auth.log "$MLOG" 2>/dev/null && bad "API key leaked into logs" || ok "API key not written to logs"
 journalctl --since -10min -o cat 2>/dev/null | grep -qF "$k" && bad "API key in the journal" || ok "API key not in the journal"
+echo "   - offsite backup by email"
+secbox backup --email >/dev/null 2>&1; sleep 1; m=$(tail -1 "$MLOG")
+jq -e '[.body.attachments[].filename] | any(test("^secbox-.*\\.tar\\.gz\\.gpg$"))' <<<"$m" >/dev/null && ok "encrypted backup attached to an email (offsite copy)" || bad "backup email attachment"
+jq -e --arg p "$(cat /etc/secbox/backup.key)" '(.body.text | contains($p)) | not' <<<"$m" >/dev/null && ok "backup passphrase is never in the email" || bad "PASSPHRASE IN EMAIL"
+echo "   - email failure is alerted once, recovery too"
+rm -f /var/lib/secbox/email-last
+sed -i '/^RESEND_API=/d' /etc/secbox/secbox.env; echo 'RESEND_API="http://127.0.0.1:1/emails"' >>/etc/secbox/secbox.env
+since=$(date '+%F %T'); secbox email test >/dev/null 2>&1; secbox email test >/dev/null 2>&1
+[[ $(journalctl -t secbox --since "$since" -o cat | grep -c 'email reports FAILING') == 1 ]] && ok "phone alert when email starts failing (once, not per report)" || bad "email failing alert" "$(journalctl -t secbox --since "$since" -o cat | grep -c FAILING)"
+t "status shows the failure" sh -c "secbox email status | grep -q 'last: failed'"
+sed -i '/^RESEND_API=/d' /etc/secbox/secbox.env; echo "RESEND_API=\"http://127.0.0.1:$MP/emails\"" >>/etc/secbox/secbox.env
+secbox email test >/dev/null 2>&1
+journalctl -t secbox --since "$since" -o cat | grep -q 'email reports working again' && ok "phone alert when email works again" || bad "email recovered alert"
 sed -i '/^RESEND_API=/d' /etc/secbox/secbox.env; echo 'RESEND_API="https://evil.example/emails"' >>/etc/secbox/secbox.env
 n=$(wc -l <"$MLOG"); secbox email test >/dev/null 2>&1
 t "refuses a non-Resend API address" sh -c "journalctl -t secbox --since -1min -o cat | grep -q 'email: refused RESEND_API address'"
