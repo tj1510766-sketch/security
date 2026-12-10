@@ -245,6 +245,20 @@ tn "commands reject a mistyped option (selftest --quite)" secbox selftest --quit
 tn "commands reject extra arguments (health --quiet x)"   secbox health --quiet x
 tn "backup rejects an unknown option"                     secbox backup --everything
 
+echo "== 15b. Data minimisation / retention"
+t  "retention is set (1 day) and caps the journal"  sh -c "secbox set DATA_RETENTION_DAYS 1 >/dev/null && grep -q 'MaxRetentionSec=1day' /etc/systemd/journald.conf.d/secbox.conf"
+tn "retention rejects a silly value"                secbox set DATA_RETENTION_DAYS 9999
+# an old rotated connection log is deleted by the hourly enforcer
+install -d -m 700 /var/log/suricata; : >/var/log/suricata/eve.json.testold; touch -d '3 days ago' /var/log/suricata/eve.json.testold
+secbox flowguard >/dev/null 2>&1 || true
+[[ ! -e /var/log/suricata/eve.json.testold ]] && ok "connection logs past the window are auto-deleted" || { bad "retention prune" "old eve file kept"; rm -f /var/log/suricata/eve.json.testold; }
+# forget wipes a device's stored activity
+install -d -m 700 /var/lib/secbox/traffic; echo "1,2,3" >/var/lib/secbox/traffic/testa.csv; echo x >/var/lib/secbox/traffic/testa.bypass-blocked
+secbox forget testa >/dev/null 2>&1
+[[ ! -e /var/lib/secbox/traffic/testa.csv && ! -e /var/lib/secbox/traffic/testa.bypass-blocked ]] && ok "forget deletes a device's stored activity" || bad "forget"
+tn "forget needs a target"                          secbox forget
+t  "no permanent destination-history (.seen) files" sh -c "! ls /var/lib/secbox/traffic/*.seen >/dev/null 2>&1"
+
 echo "== 16. ACSC Essential Eight"
 for m in /tmp /var/tmp /home; do
   cp /bin/true "$m/sbx-e8-exec" && chmod 755 "$m/sbx-e8-exec"

@@ -476,7 +476,19 @@ WHAT IT SEES (for every device)
  - Which services it contacts (every DNS lookup) and which it was blocked from
  - The server name of every encrypted connection (TLS SNI), when intrusion
    prevention is on
- - Destinations the device has never contacted before (common sign of a leak)
+ - Which sites a device resolves privately, bypassing the filter (a sign of
+   browser/antivirus "secure DNS")
+
+HOW LITTLE IT KEEPS (data minimisation)
+ - All of the above is kept only long enough to raise alerts and reports -
+   by default 1 day - then deleted automatically. Set it under "How long
+   activity logs are kept", or turn site logging off entirely ("Record
+   which sites each device visits").
+ - SecBox never records the content of your traffic, only these summaries.
+ - "Delete a device's stored activity" and "Wipe all logs" erase it on demand.
+ - What is kept is stored only on YOUR server, readable only by root.
+ - The security audit log (who logged in, admin actions) is separate and
+   kept for the Essential Eight; it holds no browsing data.
 
 WHAT IT DOES ABOUT IT
  - Blocks trackers, analytics and operating-system telemetry for all apps
@@ -505,7 +517,8 @@ menu_data() {
   local c n h v lvl ips doh aq thr
   while true; do
     lvl=$(env_get PRIVACY_LEVEL); ips=$(env_get IPS_MODE); doh=$(env_get DOH_BLOCK)
-    aq=$(env_get AUTO_QUARANTINE); thr=$(env_get UPLOAD_ALERT_MB)
+    aq=$(env_get AUTO_QUARANTINE); thr=$(env_get UPLOAD_ALERT_MB); local ret dlog
+    ret=$(env_get DATA_RETENTION_DAYS); dlog=$(env_get DNS_LOGGING)
     c=$(menu "Data & leak protection — what leaves your devices, and stopping what shouldn't." \
       flows    "Data leaving each device (summary, last 24h)" \
       device   "Detailed data-flow report for one device" \
@@ -518,6 +531,10 @@ menu_data() {
       thresh   "Upload alert threshold                  [now: ${thr:-500} MB/hour]" \
       autoq    "Auto-quarantine on suspicious upload    [now: ${aq:-no}]" \
       doh      "Block encrypted-DNS bypass (DoH/DoT)    [now: ${doh:-yes}]" \
+      retain   "How long activity logs are kept         [now: ${ret:-1} day(s)]" \
+      dnslog   "Record which sites each device visits   [now: ${dlog:-yes}]" \
+      forget   "Delete a device's stored activity now" \
+      purge    "Wipe all connection/DNS logs now" \
       explain  "How SecBox sees your data (and its limits)" \
       back     "<- Back") || return
     case $c in
@@ -552,6 +569,22 @@ menu_data() {
                else ask "Automatically cut a device's internet when it uploads suspiciously?\n\nSafer against leaks; may occasionally interrupt a big legitimate upload (e.g. photo backup) until you release it." && show_cmd "Setting" "$SB" set AUTO_QUARANTINE yes; fi ;;
       doh)     if [[ $doh == yes ]]; then ask_no "Allow apps to use their own encrypted DNS? Their lookups would bypass SecBox's filtering and monitoring." && show_cmd "Setting" "$SB" set DOH_BLOCK no
                else show_cmd "Setting" "$SB" set DOH_BLOCK yes; fi ;;
+      retain)  v=$(menu "How long to keep per-device activity logs (connections, DNS), then auto-delete. Shorter = more private. Essential Eight audit logs are separate and kept regardless." \
+                  1 "1 day (most private, recommended)" \
+                  7 "7 days" \
+                  30 "30 days") || continue
+               show_cmd "Data retention" "$SB" set DATA_RETENTION_DAYS "$v" ;;
+      dnslog)  if [[ $dlog == yes ]]; then ask_no "Stop recording which sites each device visits?
+
+More private, but disables the 'services contacted' report, DNS-tunnelling detection and hidden-lookup alerts. Bypass BLOCKING still works." && show_cmd "Setting" "$SB" set DNS_LOGGING no
+               else show_cmd "Setting" "$SB" set DNS_LOGGING yes; fi ;;
+      forget)  n=$(pick_device "Delete stored activity for which device?") || continue
+               ask "Delete SecBox's stored activity (traffic counts, bypass flags) for '$n' now?" \
+                 && show_cmd "Forget device data" "$SB" forget "$n" ;;
+      purge)   ask "Wipe ALL stored connection and DNS logs right now?
+
+This clears what sites devices have visited. Security audit logs and tamper evidence are kept." \
+                 && show_cmd "Purge logs" "$SB" purge-logs ;;
       explain) data_explainer ;;
       back)    return ;;
     esac

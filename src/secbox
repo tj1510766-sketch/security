@@ -41,6 +41,7 @@ load_env() {
   : "${UPLOAD_ALERT_MB:=500}" "${AUTO_QUARANTINE:=no}" "${DNS_LOGGING:=yes}" "${QUARANTINE:=}"
   : "${CT_LIMIT_PER_DEVICE:=4096}" "${MODULE_LOCK:=no}" "${SMTP_BLOCK:=yes}" "${SSH_MFA:=no}" "${REBOOT_TIME:=17:30}"
   : "${RESEND_TO:=}" "${RESEND_FROM:=onboarding@resend.dev}" "${RESEND_API:=https://api.resend.com/emails}"
+  : "${DATA_RETENTION_DAYS:=1}" "${BACKUP_EMAIL:=yes}"
   SERVICES=("${CORE_SERVICES[@]}")
   [[ $IPS_MODE != off ]] && SERVICES+=(secbox-ips)
   return 0
@@ -223,8 +224,9 @@ cmd_remove() {
   cat -s "$WG_CONF" >"$WG_CONF.tmp" && cat "$WG_CONF.tmp" >"$WG_CONF" && rm -f "$WG_CONF.tmp"
   [[ -f $CLIENT_DIR/$name.conf ]] && shred -u "$CLIENT_DIR/$name.conf" 2>/dev/null || rm -f "$CLIENT_DIR/$name.conf"
   wg_reload
+  forget_device "$name"
   logger -t secbox "device removed: $name" || true
-  info "Device '$name' removed and its access revoked immediately."
+  info "Device '$name' removed, its access revoked, and its stored activity deleted."
 }
 
 cmd_list() {
@@ -1398,7 +1400,7 @@ cmd_daily() {
 
   # 4. data flow summary
   report+="$(traffic_summary_line)"$'\n'
-  update_seen_domains || true
+  retention_enforce || true
 
   echo "$report" >"$STATE_DIR/daily-last.txt"
   notify "SecBox $(host): daily security report" "$prio" "shield" "$report"
@@ -1465,6 +1467,7 @@ cmd_status() {
   printf '  %-28s %s\n' "Intrusion prevention:" "$IPS_MODE"
   printf '  %-28s %s\n' "Encrypted-DNS bypass block:" "$DOH_BLOCK$([[ $DOH_BLOCK == yes ]] && echo " ($(cat "$DOH_DIR/learned4" "$DOH_DIR/learned6" 2>/dev/null | wc -l) provider addresses learned, refreshed $(cat "$DOH_DIR/last-refresh" 2>/dev/null || echo never))")"
   printf '  %-28s %s\n' "Vulnerabilities:" "$([[ -x $VULN ]] && "$VULN" report --summary 2>/dev/null || echo 'no scan yet: sudo secbox vulnscan run')"
+  printf '  %-28s %s\n' "Data kept (device activity):" "${DATA_RETENTION_DAYS:-1} day(s), then auto-deleted  (DNS logging: $DNS_LOGGING)"
   printf '  %-28s %s\n' "Vulnerability auto-fix:" "$(vuln_autofix_state)"
   printf '  %-28s %s\n' "Email reports:" "$(email_ready && echo "on -> $RESEND_TO (last: $(cat "$STATE_DIR/email-last" 2>/dev/null || echo 'none yet'); offsite backup weekly: ${BACKUP_EMAIL:-yes})" || echo off)"
   printf '  %-28s %s\n' "DNS bypass alerts (7 days):" "$(b=$(dns_bypass_recent 168 || true); echo "${b:-none}")"
@@ -1521,12 +1524,15 @@ MONITORING & RECOVERY
   events                  Security events: logins, bans, sudo use, file changes
 
 DATA FLOW & LEAK PREVENTION
-  traffic [device] [hours]   What each device sends out, to where; new destinations; blocks
+  traffic [device] [hours]   What each device sends out, to where, and what was blocked
+  forget <device>|--all   Delete stored activity for a device (or all devices) now
+  purge-logs [--all]      Wipe connection/DNS logs now (--all also wipes the system journal)
   quarantine <device>     Cut a device's internet instantly (suspected leak/infection)
   release <device>        Restore a quarantined device
   privacy [standard|strict|max]   Tracker/telemetry blocking level
   ips [status|alerts|update|ips|ids|off]   Intrusion prevention (Suricata)
-  set <KEY> <value>       UPLOAD_ALERT_MB, AUTO_QUARANTINE, DOH_BLOCK, DNS_LOGGING, SMTP_BLOCK, MODULE_LOCK, VULN_AUTOFIX, RESEND_TO, RESEND_FROM
+  set <KEY> <value>       UPLOAD_ALERT_MB, AUTO_QUARANTINE, DOH_BLOCK, DNS_LOGGING, DATA_RETENTION_DAYS,
+                          SMTP_BLOCK, MODULE_LOCK, VULN_AUTOFIX, BACKUP_EMAIL, RESEND_TO, RESEND_FROM
 
 SELF-PROTECTION
   tamper-check            Check for tampering (keys, cron, startup, SUID, root accounts, VPN peers)
@@ -1556,6 +1562,83 @@ TRAFFIC_DIR="$STATE_DIR/traffic"
 MB=1048576
 
 # Hourly: sample WireGuard per-device counters, detect unusual uploads, process IPS alerts
+# Data minimisation: SecBox keeps per-device activity (connection/DNS logs) only long enough
+# for its own alerts and reports (DATA_RETENTION_DAYS, default 1), then deletes it. This runs
+# hourly (cheap) and from the daily job. Essential Eight audit (auditd) and tamper evidence are
+# separate and keep their own retention.
+apply_journald_retention() { # cap the system journal (holds the DNS query log) to the retention window
+  local days=${DATA_RETENTION_DAYS:-1} d=/etc/systemd/journald.conf.d/secbox.conf
+  [[ $days =~ ^[0-9]+$ ]] || days=1
+  [[ -d ${d%/*} ]] || install -d "${d%/*}"
+  printf '[Journal]\nStorage=persistent\nSystemMaxUse=200M\nMaxRetentionSec=%sday\nCompress=yes\nForwardToSyslog=yes\nSplitMode=none\n' "$days" >"$d"
+  systemctl restart systemd-journald 2>/dev/null || true
+}
+
+forget_device() { # name -> delete this device's stored activity (counts, stamps)
+  local name=$1 f
+  for f in "$TRAFFIC_DIR/$name.csv" "$TRAFFIC_DIR/$name.seen"; do
+    [[ -e $f ]] && { shred -u "$f" 2>/dev/null || rm -f "$f"; }
+  done
+  rm -f "$TRAFFIC_DIR/$name".bypass-* 2>/dev/null || true
+  [[ -f $TRAFFIC_DIR/anomalies.log ]] && { grep -v " $name: " "$TRAFFIC_DIR/anomalies.log" >"$TRAFFIC_DIR/anomalies.log.t" 2>/dev/null && mv "$TRAFFIC_DIR/anomalies.log.t" "$TRAFFIC_DIR/anomalies.log" || true; }
+}
+
+cmd_forget() {
+  need_root forget; load_env; install -d -m 700 "$TRAFFIC_DIR"
+  local who=${1:-}
+  [[ -n $who ]] || die "usage: secbox forget <device> | --all   (deletes stored activity for a device, or all)"
+  with_lock
+  if [[ $who == --all ]]; then
+    local f name
+    for f in "$CLIENT_DIR"/*.conf; do [[ -e $f ]] || continue; forget_device "$(basename "$f" .conf)"; done
+    rm -f "$TRAFFIC_DIR"/*.seen "$TRAFFIC_DIR"/*.bypass-* 2>/dev/null || true
+    : >"$TRAFFIC_DIR/anomalies.log" 2>/dev/null || true
+    vuln_log "activity data wiped for all devices"; info "Deleted stored activity for all devices."
+  else
+    valid_name "$who"; forget_device "$who"
+    vuln_log "activity data wiped: $who"; info "Deleted stored activity for '$who'."
+  fi
+}
+
+cmd_purgelogs() {
+  need_root purge-logs; load_env
+  local all=${1:-}
+  [[ -z $all || $all == --all ]] || die "usage: secbox purge-logs [--all]"
+  with_lock
+  # connection/TLS logs
+  : >/var/log/suricata/eve.json 2>/dev/null || true
+  : >/var/log/suricata/fast.log 2>/dev/null || true
+  find /var/log/suricata -maxdepth 1 -type f \( -name 'eve.json.*' -o -name 'fast.log.*' -o -name 'stats.log*' \) -delete 2>/dev/null || true
+  systemctl kill -s HUP secbox-ips.service 2>/dev/null || true
+  # the DNS query log lives in the journal
+  if [[ $all == --all ]]; then
+    journalctl --rotate >/dev/null 2>&1 || true; journalctl --vacuum-time=1s >/dev/null 2>&1 || true
+    echo "Wiped connection logs AND the whole system journal (this also clears SSH-login and event history; the audit log is kept)."
+  else
+    journalctl --vacuum-time="${DATA_RETENTION_DAYS:-1}d" >/dev/null 2>&1 || true
+    echo "Wiped connection logs; DNS query log trimmed to the retention window. (--all also wipes the system journal.)"
+  fi
+  vuln_log "activity logs purged${all:+ (all)}"
+}
+
+retention_enforce() {
+  local days=${DATA_RETENTION_DAYS:-1} rows
+  [[ $days =~ ^[0-9]+$ ]] || days=1
+  # Suricata connection/TLS log: delete rotated copies past the window (current file is size+daily capped)
+  find /var/log/suricata -maxdepth 1 -type f \( -name 'eve.json.*' -o -name 'fast.log.*' -o -name 'stats.log*' \)     -mtime +"$days" -delete 2>/dev/null || true
+  # The system journal holds the DNS query log (every domain each device visits): expire it to the window
+  journalctl --vacuum-time="${days}d" >/dev/null 2>&1 || true
+  # Per-device hourly byte counts: keep only the window (plus a little, for the upload-average baseline)
+  rows=$(( days * 24 )); (( rows < 24 )) && rows=24
+  local f
+  for f in "$TRAFFIC_DIR"/*.csv; do
+    [[ -e $f ]] || continue
+    (( $(wc -l <"$f") > rows )) && { tail -n "$rows" "$f" >"$f.t" && mv "$f.t" "$f"; }
+  done
+  # bypass alert stamps and any leftover destination-history files
+  find "$TRAFFIC_DIR" -maxdepth 1 -type f \( -name '*.bypass-*' -mtime +1 -o -name '*.seen' \) -delete 2>/dev/null || true
+}
+
 cmd_flowguard() {
   need_root flowguard; load_env
   install -d -m 700 "$TRAFFIC_DIR"
@@ -1579,7 +1662,8 @@ cmd_flowguard() {
     avg=$( { tail -n 168 "$TRAFFIC_DIR/$name.csv" 2>/dev/null || true; } | awk -F, '{s+=$2; n++} END{print (n? int(s/n) : 0)}')
     echo "$now,$up,$down" >>"$TRAFFIC_DIR/$name.csv"
     n=$(wc -l <"$TRAFFIC_DIR/$name.csv")
-    (( n > 2000 )) && { tail -n 1500 "$TRAFFIC_DIR/$name.csv" >"$TRAFFIC_DIR/$name.csv.t"; mv "$TRAFFIC_DIR/$name.csv.t" "$TRAFFIC_DIR/$name.csv"; }
+    local keep=$(( ${DATA_RETENTION_DAYS:-1} * 24 )); (( keep < 24 )) && keep=24
+    (( n > keep )) && { tail -n "$keep" "$TRAFFIC_DIR/$name.csv" >"$TRAFFIC_DIR/$name.csv.t"; mv "$TRAFFIC_DIR/$name.csv.t" "$TRAFFIC_DIR/$name.csv"; }
 
     local reason=""
     (( up > thr )) && reason="uploaded $(( up / MB )) MB in the last hour (limit ${UPLOAD_ALERT_MB} MB)"
@@ -1602,6 +1686,7 @@ cmd_flowguard() {
   dns_tunnel_scan || true
   dns_bypass_scan || true
   ips_alert_scan || true
+  retention_enforce || true
 }
 
 # DNS bypass: a device that resolves names somewhere other than SecBox escapes the filter
@@ -1789,16 +1874,6 @@ traffic_summary_line() {
   echo "Uploads (24h): $(hb $total_up) total${top:+, most from $top ($(hb $topv))} | upload alerts today: ${anomalies:-0} | quarantined: ${QUARANTINE:-none}"
 }
 
-update_seen_domains() {
-  local f name ip
-  install -d -m 700 "$TRAFFIC_DIR"
-  for f in "$CLIENT_DIR"/*.conf; do
-    [[ -e $f ]] || continue
-    name=$(basename "$f" .conf); ip=$(dev_ip4 "$name")
-    { cat "$TRAFFIC_DIR/$name.seen" 2>/dev/null || true; dns_queries 25 "$ip" | awk '{print $2}' | base_domain; } \
-      | sort -u >"$TRAFFIC_DIR/$name.seen.t" && mv "$TRAFFIC_DIR/$name.seen.t" "$TRAFFIC_DIR/$name.seen"
-  done
-}
 
 cmd_traffic() {
   need_root traffic; load_env
@@ -1840,13 +1915,6 @@ cmd_traffic() {
     dns_queries "$hours" "$ip" | awk '{print $2}' >"$tmp"
     echo "Services contacted (by lookups) — top 20:"
     base_domain <"$tmp" | sort | uniq -c | sort -rn | head -20 | awk '{printf "  %7d  %s\n", $1, $2}'
-    echo
-    echo "NEW destinations never seen from this device before:"
-    if [[ -s $TRAFFIC_DIR/$dev.seen ]]; then
-      base_domain <"$tmp" | sort -u | comm -23 - "$TRAFFIC_DIR/$dev.seen" | head -25 | sed 's/^/  + /'
-    else
-      echo "  (baseline builds after the first daily report)"
-    fi
     echo
     echo "Blocked (trackers / telemetry / malware / bypass attempts) — top 15:"
     dns_blocked "$hours" "$ip" | awk '{print $2}' | sort | uniq -c | sort -rn | head -15 | awk '{printf "  %7d  %s\n", $1, $2}'
@@ -1994,7 +2062,8 @@ cmd_set() {
     RESEND_TO) [[ $v =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(,[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}){0,4}$ ]] || die "RESEND_TO must be 1-5 email addresses, comma-separated" ;;
     VULN_AUTOFIX) [[ $v == safe || $v == off ]] || die "VULN_AUTOFIX must be safe or off (risky fixes are never automatic)" ;;
     RESEND_FROM) [[ $v =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "RESEND_FROM must be one email address on a domain verified in Resend" ;;
-    *) die "settable: UPLOAD_ALERT_MB <n> | CT_LIMIT_PER_DEVICE <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no) | RESEND_TO <emails> | RESEND_FROM <email> | VULN_AUTOFIX safe|off | BACKUP_EMAIL yes|no" ;;
+    DATA_RETENTION_DAYS) [[ $v =~ ^[0-9]+$ && $v -ge 1 && $v -le 90 ]] || die "DATA_RETENTION_DAYS must be a number from 1 to 90 (days of device-activity logs to keep)" ;;
+    *) die "settable: UPLOAD_ALERT_MB <n> | CT_LIMIT_PER_DEVICE <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no) | RESEND_TO <emails> | RESEND_FROM <email> | VULN_AUTOFIX safe|off | BACKUP_EMAIL yes|no | DATA_RETENTION_DAYS <1-90>" ;;
   esac
   set_env "$k" "$v"; load_env
   case $k in
@@ -2002,6 +2071,7 @@ cmd_set() {
       [[ $k == DOH_BLOCK && $IPS_MODE != off ]] && { write_doh_ips_rules && ips_rules_update --offline >/dev/null 2>&1 || true; } ;;
     DNS_LOGGING) apply_dns_logging ;;
     VULN_AUTOFIX) rm -f "$VULN_AUTOFIX_PAUSED"; vuln_log "automatic fixing set to $v" ;;
+    DATA_RETENTION_DAYS) apply_journald_retention; retention_enforce; info "Device-activity logs now kept for $v day(s); older data deleted." ;;
     MODULE_LOCK) [[ $v == yes ]] && echo "Takes effect at the next reboot (kernel module loading is then locked until the following reboot)."
                  [[ $v == no && $(sysctl -n kernel.modules_disabled) == 1 ]] && echo "Module loading stays locked until the next reboot." ;;
   esac
@@ -2071,6 +2141,11 @@ t_dohips()  { # every DoH name is also blocked by server name in the live IPS ru
   (( got == want )) && grep -q 'dns.avastdns.com' /var/lib/suricata/rules/suricata.rules
 }
 t_email()   { [[ $(cut -d' ' -f1 "$STATE_DIR/email-last" 2>/dev/null) != failed ]]; }
+t_retention() { # no connection/DNS logs kept past the retention window (+1 day grace)
+  local d=$(( ${DATA_RETENTION_DAYS:-1} + 1 ))
+  [[ -z $(find /var/log/suricata -maxdepth 1 -name 'eve.json.*' -mtime +"$d" 2>/dev/null) ]] \
+    && grep -q "MaxRetentionSec" /etc/systemd/journald.conf.d/secbox.conf 2>/dev/null
+}
 t_dohfresh() { [[ -n $(find "$DOH_DIR/last-refresh" -mtime -3 2>/dev/null) ]]; }
 t_quar()    { nft list set inet secbox quarantine4 >/dev/null; }
 t_dnslog()  { journalctl -q -u unbound --since -2h -o cat | has 'info: 1'; }
@@ -2141,6 +2216,7 @@ cmd_selftest() {
     st_check "ssh-audit installed (SSH encryption check)" t_sshaudit
     st_check "vulnerability auto-fix not paused by a failed fix" t_autofix
     email_ready && st_check "email reports delivering (last send accepted by Resend)" t_email
+    st_check "device-activity logs pruned to the retention window (data minimisation)" t_retention
     echo "Access & integrity"
     st_check "SSH: keys only, no root login, config valid" t_ssh
     st_check "fail2ban guarding SSH" t_f2b
@@ -2764,6 +2840,8 @@ main() {
     test-alert)       cmd_test_alert "$@" ;;
     events)           cmd_events "$@" ;;
     traffic)          cmd_traffic "$@" ;;
+    forget)           cmd_forget "$@" ;;
+    purge-logs)       cmd_purgelogs "$@" ;;
     flowguard)        cmd_flowguard "$@" ;;
     quarantine)       cmd_quarantine "$@" ;;
     release)          cmd_release "$@" ;;

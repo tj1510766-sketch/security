@@ -37,13 +37,14 @@ UPLOAD_ALERT_MB="${UPLOAD_ALERT_MB:-500}"   # alert if a device uploads more tha
 AUTO_QUARANTINE="${AUTO_QUARANTINE:-no}"    # yes = cut a device off automatically on suspicious upload
 DOH_BLOCK="${DOH_BLOCK:-yes}"          # stop apps bypassing SecBox with their own encrypted DNS
 DNS_LOGGING="${DNS_LOGGING:-yes}"      # record which services each device contacts (for reports)
+DATA_RETENTION_DAYS="${DATA_RETENTION_DAYS:-1}"  # days of per-device activity logs to keep, then auto-delete
 BLOCKLIST_EXTRA="${BLOCKLIST_EXTRA:-}" # extra blocklist URLs (space-separated)
 MODULE_LOCK="${MODULE_LOCK:-auto}"     # yes = lock kernel module loading after boot (blocks rootkit modules)
 SMTP_BLOCK="${SMTP_BLOCK:-auto}"       # yes = VPN devices cannot send mail directly on port 25 (anti-spam)
 LOCK_CLOUD_USERS="${LOCK_CLOUD_USERS:-yes}"  # yes = disable unused default cloud logins (linuxuser/ubuntu)
 # =============================================================================
 
-SECBOX_VERSION="1.1.0"
+SECBOX_VERSION="1.2.0"
 WG_NET4_PREFIX="10.66.66"
 WG_NET6_PREFIX="fd42:42:42::"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
@@ -220,6 +221,7 @@ DOH_BLOCK="$DOH_BLOCK"
 UPLOAD_ALERT_MB="$UPLOAD_ALERT_MB"
 AUTO_QUARANTINE="$AUTO_QUARANTINE"
 DNS_LOGGING="$DNS_LOGGING"
+DATA_RETENTION_DAYS="$DATA_RETENTION_DAYS"
 MODULE_LOCK="$MODULE_LOCK"
 SMTP_BLOCK="$SMTP_BLOCK"
 SSH_MFA="$SSH_MFA"
@@ -603,7 +605,7 @@ systemctl enable auditd >/dev/null 2>&1
 augenrules --load >/dev/null 2>&1 || echo "(audit rules already locked; they apply after the next reboot)"
 
 install -d /etc/systemd/journald.conf.d
-printf '[Journal]\nStorage=persistent\nSystemMaxUse=1G\nCompress=yes\nForwardToSyslog=yes\n# one sealed system journal (per-user files hit a systemd FSS verification bug; logs readable by root/adm only)\nSplitMode=none\n' >/etc/systemd/journald.conf.d/secbox.conf
+printf '[Journal]\nStorage=persistent\nSystemMaxUse=200M\nMaxRetentionSec=%sday\nCompress=yes\nForwardToSyslog=yes\n# one sealed system journal (per-user files hit a systemd FSS verification bug; logs readable by root/adm only)\nSplitMode=none\n' "$DATA_RETENTION_DAYS" >/etc/systemd/journald.conf.d/secbox.conf
 systemctl restart systemd-journald
 
 systemctl enable --now apparmor >/dev/null 2>&1 || true
@@ -669,8 +671,10 @@ Wants=wg-quick@wg0.service
 
 [Service]
 Type=simple
+ExecStartPre=-/bin/rm -f /run/secbox-ips.pid
 ExecStart=/usr/bin/suricata -c /etc/suricata/suricata.yaml -q 0 --pidfile /run/secbox-ips.pid \\
   --set default-rule-path=/var/lib/suricata/rules \\
+  --set stats.interval=3600 \\
   --set nfq.mode=accept --set nfq.fail-open=yes \\
   --set vars.address-groups.HOME_NET=[${WG_NET4_PREFIX}.0/24,${WG_NET6_PREFIX}/64] \\
   --set detect.profile=medium
@@ -689,7 +693,8 @@ EOF
   cat >/etc/logrotate.d/secbox-ips <<'EOF'
 /var/log/suricata/*.log /var/log/suricata/*.json {
     daily
-    rotate 7
+    rotate 1
+    maxsize 100M
     missingok
     notifempty
     compress

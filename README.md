@@ -315,7 +315,28 @@ sudo secbox ips ids                     # alert-only instead of blocking
 sudo secbox privacy max                 # most aggressive tracker blocking
 sudo secbox allow example.com           # unblock a site wrongly blocked
 sudo secbox block example.com           # block a site on all devices
+sudo secbox set DATA_RETENTION_DAYS 1   # keep activity logs 1 day, then auto-delete (1-90)
+sudo secbox set DNS_LOGGING no          # stop recording which sites devices visit at all
+sudo secbox forget <device>             # delete one device's stored activity now
+sudo secbox purge-logs                  # wipe all connection/DNS logs now
 ```
+
+### How little SecBox keeps (data minimisation)
+
+SecBox is built to **keep as little about your activity as possible**. It never records the *content* of your traffic (it can't — it's encrypted), only short-lived summaries it needs for its own alerts and reports:
+
+| Data | Kept for | Holds |
+|---|---|---|
+| Connection / TLS server-name log (`eve.json`) | **1 day**, then deleted | which servers each device connected to |
+| DNS query log (in the system journal) | **1 day** (journal capped) | which domains each device looked up |
+| Per-device byte counts (`traffic/*.csv`) | 1 day | upload/download totals per hour — no destinations |
+| Essential Eight **audit log** (who logged in, admin actions) | its own retention | security events — **no browsing data** |
+
+- The window is one setting: `sudo secbox set DATA_RETENTION_DAYS <1-90>` (default **1**). Shorter is more private; longer helps investigate an incident.
+- Everything is stored **only on your own server**, readable only by root, and **deleted automatically** once past the window (enforced hourly, not just by log rotation).
+- SecBox no longer keeps a permanent list of sites a device has visited.
+- Wipe on demand: `sudo secbox forget <device>` (or `--all`), and `sudo secbox purge-logs` (`--all` also clears the system journal). Removing a device deletes its stored activity automatically.
+- Most private of all: `sudo secbox set DNS_LOGGING no` — SecBox then never records which sites a device visits (bypass *blocking* still works; the "services contacted" report and DNS-tunnelling/hidden-lookup detection switch off).
 
 ### When a browser tries "secure DNS" (DoH)
 Chrome, Edge, Brave and Firefox can send look-ups straight to Cloudflare or Google over HTTPS ("Use secure DNS"). That skips SecBox's filtering, and it can also give odd results, such as Google search showing pages from one unrelated site. SecBox blocks it, and the browser falls back to normal DNS through SecBox. For the cleanest result, switch the setting off on each device:
@@ -350,7 +371,7 @@ sudo secbox traffic <device> 24   # a device's look-ups; few or none while it is
 - **SecBox does not read the content of HTTPS traffic.** Doing so would need a fake root certificate on every device: apps ignore it, banking apps refuse to run, and the certificate becomes a weak point of its own. SecBox monitors volumes, destinations, server names and threat signatures instead.
 - It protects a device only while that device is connected, so keep always-on modes enabled.
 - Some streaming services and banks block data-centre IPs. Use the WireGuard app's **Excluded applications** (Android), or pause the VPN briefly.
-- Per-device DNS activity is stored on *your* server for about 2–4 weeks. Turn it off with `sudo secbox set DNS_LOGGING no`.
+- Per-device activity is stored on *your* server, readable only by root, and kept just **1 day** by default (`DATA_RETENTION_DAYS`), then auto-deleted. Turn site logging off entirely with `sudo secbox set DNS_LOGGING no`, or wipe now with `sudo secbox purge-logs`. See "How little SecBox keeps" above.
 
 ---
 
@@ -879,7 +900,9 @@ All commands run as `sudo secbox <command>`.
 | `allow <domain>` / `block <domain>` | Never block / always block a domain |
 | `privacy standard\|strict\|max` | Tracker and telemetry blocking level |
 | `ips status\|alerts [hours]\|update\|ips\|ids\|off` | Intrusion prevention |
-| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `CT_LIMIT_PER_DEVICE`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SMTP_BLOCK`, `MODULE_LOCK`, `VULN_AUTOFIX`, `BACKUP_EMAIL`, `RESEND_TO`, `RESEND_FROM` |
+| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `CT_LIMIT_PER_DEVICE`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SMTP_BLOCK`, `MODULE_LOCK`, `VULN_AUTOFIX`, `BACKUP_EMAIL`, `DATA_RETENTION_DAYS`, `RESEND_TO`, `RESEND_FROM` |
+| `forget <device>\|--all` | Delete stored activity for a device (or all devices) now |
+| `purge-logs [--all]` | Wipe all connection/DNS logs now (`--all` also wipes the system journal) |
 | `vulnscan run [--refresh]` | Scan this server (read-only); `--refresh` forces a new vulnerability-data download |
 | `vulnscan report [--export]` / `vulnscan list` / `vulnscan history` | Read the findings; export A4 HTML + text to your home folder (and email); one line per finding; past scans |
 | `vulnscan fix <id>` / `--all-safe` / `--severity S` `[--dry-run]` | Fix with QA and automatic rollback (see section 12) |
@@ -955,6 +978,7 @@ Set these in the SETTINGS block at the top of `secbox-install.sh`, or as environ
 | `CT_LIMIT_PER_DEVICE` | `4096` | Max open connections per device |
 | `DOH_BLOCK` | `yes` | Block DNS-filter bypass: DoH/DoT/DoQ provider names are refused at DNS and their addresses (fixed list + learned daily by `doh-refresh`) blocked; attempts are alerted per device |
 | `BACKUP_EMAIL` | `yes` | Email the encrypted backup weekly as an offsite copy (needs email set up) |
+| `DATA_RETENTION_DAYS` | `1` | Days of per-device activity logs (connections, DNS, byte counts) to keep before automatic deletion (1–90). Audit logs are separate. |
 | `VULN_AUTOFIX` | `off` | `safe` = apply safe vulnerability fixes automatically (same as `vulnscan autofix on`). There is no mode for risky fixes. |
 | `RESEND_TO` / `RESEND_FROM` | *(empty)* / `onboarding@resend.dev` | Email reports: recipients (up to 5, comma-separated) and sender |
 | `DNS_LOGGING` | `yes` | Record which services each device contacts |
@@ -997,7 +1021,7 @@ SecBox ships with an end-to-end test suite that runs against a live server:
 ```bash
 sudo bash tests/run-e2e.sh
 ```
-It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **125 checks** through the tunnels and removes everything afterwards:
+It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **131 checks** through the tunnels and removes everything afterwards:
 
 - **VPN:** tunnel, exit IP, IPv6 inside the tunnel, pre-shared keys
 - **DNS:** filtering (ads, Windows telemetry, threat intel), DNSSEC, Firefox/iCloud canaries, DoH hostnames
