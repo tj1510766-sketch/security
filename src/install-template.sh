@@ -39,7 +39,7 @@ SMTP_BLOCK="${SMTP_BLOCK:-auto}"       # yes = VPN devices cannot send mail dire
 LOCK_CLOUD_USERS="${LOCK_CLOUD_USERS:-yes}"  # yes = disable unused default cloud logins (linuxuser/ubuntu)
 # =============================================================================
 
-SECBOX_VERSION="1.0.0"
+SECBOX_VERSION="1.1.0"
 WG_NET4_PREFIX="10.66.66"
 WG_NET6_PREFIX="fd42:42:42::"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1

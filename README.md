@@ -12,6 +12,20 @@ Every device runs the free, official **WireGuard** app. All of its traffic is en
               Essential Eight check of the gateway + Essential Eight assessment for the whole business
 ```
 
+## Quick install
+
+On a **new Ubuntu server** (24.04 LTS or 26.10, e.g. Vultr Cloud Compute 2 vCPU / 4 GB) where you can log in as root with your SSH key:
+
+```bash
+curl -fsSLO https://github.com/tj1510766-sketch/security/releases/latest/download/secbox-install.sh
+curl -fsSLO https://github.com/tj1510766-sketch/security/releases/latest/download/SHA256SUMS
+sha256sum -c SHA256SUMS && sudo bash secbox-install.sh
+```
+
+That's all: 3–6 minutes later the gateway is running, and `~/SECBOX-FIRST-LOGIN.txt` on the admin account tells you what to do next. **Read [section 3](#3-install) first** for the two minutes of preparation (Vultr account security, SSH key, firewall group). It's what keeps you from locking yourself out. Updating later is the same three lines; your keys, devices and settings are kept.
+
+Only download SecBox from this repository's [Releases](https://github.com/tj1510766-sketch/security/releases). See [SECURITY.md](SECURITY.md) to report a problem privately, and [CONTRIBUTING.md](CONTRIBUTING.md) for how changes are made.
+
 ---
 
 ## Contents
@@ -101,12 +115,18 @@ Vultr → **Deploy**:
 - **Additional features:** turn on **Auto Backups** (whole-server snapshots, your offsite copy for the Essential Eight) and **DDoS Protection** if offered.
 
 ### 3.4 Run the installer
-From the folder on your computer that holds `secbox-install.sh`:
+Log in to the new server and download the latest release straight from GitHub, checking it before it runs:
 ```bash
-scp secbox-install.sh root@YOUR_SERVER_IP:
 ssh root@YOUR_SERVER_IP
-bash secbox-install.sh
+curl -fsSLO https://github.com/tj1510766-sketch/security/releases/latest/download/secbox-install.sh
+curl -fsSLO https://github.com/tj1510766-sketch/security/releases/latest/download/SHA256SUMS
+sha256sum -c SHA256SUMS && bash secbox-install.sh
 ```
+`sha256sum -c` must print `secbox-install.sh: OK`. If it doesn't, the download is damaged or not the real release, so don't run it.
+
+**Pin a version** instead of "latest" by replacing `latest/download` with `download/v1.1.0` (see [Releases](https://github.com/tj1510766-sketch/security/releases)).
+
+**No internet on the server, or you prefer copying it yourself?** Download `secbox-install.sh` on your computer, then `scp secbox-install.sh root@YOUR_SERVER_IP:` and run `bash secbox-install.sh` on the server.
 - It takes 3–6 minutes, and the log is at `/var/log/secbox-install.log`.
 - Optionally, edit the **SETTINGS** block at the top of the file first, or pass settings as environment variables. For example: `FIRST_DEVICES="phone laptop" bash secbox-install.sh`. See [Settings reference](#18-settings-reference).
 - **Re-running is safe.** Keys, devices, settings and your sudo password are kept, so re-run after editing settings or after upgrading the server plan.
@@ -1022,6 +1042,7 @@ Test devices are named `testa`/`testb` and removed at the end. The test briefly 
 | `src/secbox` | The `secbox` command |
 | `src/secbox-panel` | The control panel (whiptail) |
 | `src/secbox-e8` | The Essential Eight assessment engine |
+| `src/secbox-vulnscan` | The vulnerability scanner (Python, read-only) |
 | `src/build.sh` | Embeds the tools into the single-file `secbox-install.sh` |
 | `tests/` | End-to-end, panel and attack-simulation tests |
 
@@ -1029,6 +1050,11 @@ After editing anything in `src/`:
 ```bash
 cd src && bash build.sh          # regenerates ../secbox-install.sh and syntax-checks it
 ```
+
+**Releasing** (maintainer only):
+1. Bump `SECBOX_VERSION` in `src/install-template.sh`, run `bash src/build.sh`.
+2. Run all tests on a live gateway: `sudo bash tests/run-e2e.sh` and `sudo bash tests/run-attacks.sh`. Everything must pass.
+3. Merge to `main`, then create a GitHub release tagged `vX.Y.Z` from `main` with two assets: `secbox-install.sh` and `SHA256SUMS` (`sha256sum secbox-install.sh > SHA256SUMS`). The README's install command always fetches the latest release.
 Then deploy to a test server, run the installer, and run `sudo bash tests/run-e2e.sh`.
 
 Conventions:
