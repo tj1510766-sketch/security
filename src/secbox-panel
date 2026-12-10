@@ -639,6 +639,47 @@ menu_monitor() {
   done
 }
 
+menu_vulnscan() {
+  local c id items=() sid sev kind title st
+  while true; do
+    c=$(menu "Vulnerability scan — checks THIS server only (never other devices). Scans change nothing; fixes always ask first." \
+      run     "Run a scan now (updates Ubuntu/CISA vulnerability data first)" \
+      report  "View the last report (most severe first)" \
+      fixone  "Fix one finding (shows the change, asks, tests before/after)" \
+      fixsafe "Fix all SAFE findings (one confirmation; risky ones are never included)" \
+      autofix "Automatic fixing: $("$SB" vulnscan autofix status 2>/dev/null | sed 's/^Auto-fix: //' | cut -c1-60)" \
+      history "History: new / fixed / still open per scan" \
+      export  "Export printable report (HTML + text) to my home folder (emailed too, if set up)" \
+      back    "<- Back") || return
+    case $c in
+      run)     run_term "$SB" vulnscan run ;;
+      report)  show_cmd "Vulnerability report" "$SB" vulnscan report ;;
+      history) show_cmd "Vulnerability scan history" "$SB" vulnscan history ;;
+      export)  show_cmd "Export vulnerability report" "$SB" vulnscan report --export ;;
+      fixsafe) run_term "$SB" vulnscan fix --all-safe ;;
+      autofix)
+        st=$("$SB" vulnscan autofix status 2>/dev/null)
+        case $st in
+          *PAUSED*) ask_no "Auto-fix is PAUSED because an automatic fix failed its checks and was rolled back.\n\nOnly resume after reading the report. Resume automatic SAFE fixes now?" \
+                      && show_cmd "Vulnerability auto-fix" "$SB" vulnscan autofix on ;;
+          *": on"*) ask "Turn OFF automatic fixing?\n\nScans and alerts continue; you fix findings yourself." \
+                      && show_cmd "Vulnerability auto-fix" "$SB" vulnscan autofix off ;;
+          *) ask "Turn ON automatic fixing?\n\nAfter each weekly scan (and when a security update is near its deadline) SecBox applies SAFE fixes only, with a backup, self-test before and after, and automatic rollback.\n\nRisky fixes (SSH, firewall, accounts, network, reboot) always wait for you." \
+               && show_cmd "Vulnerability auto-fix" "$SB" vulnscan autofix on ;;
+        esac ;;
+      fixone)
+        items=()
+        while IFS=$'\t' read -r sid sev kind title; do
+          [[ -n $sid && $kind != manual ]] && items+=("$sid" "[$sev/$kind] ${title:0:60}")
+        done < <("$SB" vulnscan list 2>/dev/null)
+        (( ${#items[@]} )) || { msg "No finding in the last scan has an automatic fix.\n\nOpen the report for the manual steps."; continue; }
+        id=$(menu "Fix which finding? (safe = reversible, risky = asks again and uses the 10-minute safety net)" "${items[@]}") || continue
+        run_term "$SB" vulnscan fix "$id" ;;
+      back) return ;;
+    esac
+  done
+}
+
 menu_qa() {
   local c f items=()
   while true; do
@@ -648,9 +689,11 @@ menu_qa() {
       backup   "Make an encrypted backup now" \
       backups  "List backups" \
       export   "Copy latest backup to my home folder (for download)" \
+      emailbk  "Email an encrypted backup now (offsite copy; also weekly)" \
       restore  "Restore settings from a backup" \
       back     "<- Back") || return
     case $c in
+      emailbk) show_cmd "Email encrypted backup" "$SB" backup --email ;;
       selftest) show_cmd "QA self-test" "$SB" selftest ;;
       update)   run_term "$SB" update ;;
       backup)   show_cmd "Backup" "$SB" backup ;;
@@ -858,6 +901,7 @@ main() {
       devices "VPN devices — add, QR code, revoke" \
       review  "Device security & privacy review — find & fix weak spots" \
       e8      "Essential Eight assessment — maturity score, fix list, printable report" \
+      vulns   "Vulnerability scan — find & fix weaknesses on this server" \
       data    "Data & leak protection — monitor & stop data leaving devices" \
       protect "Protection settings — SSH, isolation, website blocking" \
       monitor "Monitoring, alerts & logs" \
@@ -869,6 +913,7 @@ main() {
       devices) menu_devices ;;
       review)  menu_review ;;
       e8)      menu_e8 ;;
+      vulns)   menu_vulnscan ;;
       data)    menu_data ;;
       protect) menu_protection ;;
       monitor) menu_monitor ;;

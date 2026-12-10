@@ -40,6 +40,7 @@ load_env() {
   : "${PRIVACY_LEVEL:=standard}" "${BLOCKLIST_EXTRA:=}" "${IPS_MODE:=off}" "${DOH_BLOCK:=yes}"
   : "${UPLOAD_ALERT_MB:=500}" "${AUTO_QUARANTINE:=no}" "${DNS_LOGGING:=yes}" "${QUARANTINE:=}"
   : "${CT_LIMIT_PER_DEVICE:=4096}" "${MODULE_LOCK:=no}" "${SMTP_BLOCK:=yes}" "${SSH_MFA:=no}" "${REBOOT_TIME:=17:30}"
+  : "${RESEND_TO:=}" "${RESEND_FROM:=onboarding@resend.dev}" "${RESEND_API:=https://api.resend.com/emails}"
   SERVICES=("${CORE_SERVICES[@]}")
   [[ $IPS_MODE != off ]] && SERVICES+=(secbox-ips)
   return 0
@@ -57,6 +58,13 @@ set_env() { # key value  (values are simple tokens only)
 
 with_lock() { exec 9>"$LOCK_FILE"; flock -w 30 9 || die "another secbox command is running"; }
 
+# opts_only "<allowed options>" "$@": at most one option, and only an allowed one (catches typos
+# such as --quite that would otherwise be silently ignored)
+opts_only() {
+  local allowed=$1; shift
+  (( $# <= 1 )) || die "too many arguments (allowed: ${allowed:-none})"
+  [[ $# -eq 0 || " $allowed " == *" $1 "* ]] || die "unknown option '$1' (allowed: ${allowed:-none})"
+}
 valid_name() {
   [[ ${1:-} =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "device name must be 1-32 chars: letters, numbers, - or _"
 }
@@ -207,6 +215,9 @@ cmd_remove() {
   local name=${1:-}; valid_name "$name"
   with_lock
   grep -qx "# BEGIN_PEER $name" "$WG_CONF" || die "no device named '$name'"
+  # Lift any quarantine first, so its address isn't left blocked for the next device
+  # that gets it, and a later device with the same name doesn't start out quarantined.
+  grep -qw "$name" <<<"${QUARANTINE//,/ }" && quarantine_set "$name" off
   sed -i "/^# BEGIN_PEER ${name}\$/,/^# END_PEER ${name}\$/d" "$WG_CONF"
   # tidy runs of blank lines
   cat -s "$WG_CONF" >"$WG_CONF.tmp" && cat "$WG_CONF.tmp" >"$WG_CONF" && rm -f "$WG_CONF.tmp"
@@ -255,6 +266,194 @@ ip_to_dev() { # VPN IP -> device name
 DOH4="1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2, 1.1.1.3, 1.0.0.3, 8.8.8.8, 8.8.4.4, 9.9.9.9, 149.112.112.112, 9.9.9.10, 149.112.112.10, 9.9.9.11, 149.112.112.11, 208.67.222.222, 208.67.220.220, 208.67.222.123, 208.67.220.123, 94.140.14.14, 94.140.15.15, 94.140.14.140, 94.140.14.141, 76.76.2.0/24, 76.76.10.0/24, 45.90.28.0/24, 45.90.30.0/24, 185.228.168.9, 185.228.169.9, 185.228.168.168, 185.228.169.168, 194.242.2.2, 194.242.2.3, 194.242.2.4, 194.242.2.9, 86.54.11.1, 86.54.11.100"
 DOH6="2606:4700:4700::1111, 2606:4700:4700::1001, 2606:4700:4700::1112, 2606:4700:4700::1002, 2606:4700:4700::1113, 2606:4700:4700::1003, 2001:4860:4860::8888, 2001:4860:4860::8844, 2620:fe::fe, 2620:fe::9, 2620:fe::10, 2620:fe::11, 2620:119:35::35, 2620:119:53::53, 2a10:50c0::ad1:ff, 2a10:50c0::ad2:ff, 2a07:a8c0::/32, 2a07:a8c1::/32, 2a0d:2a00:1::, 2a0d:2a00:2::, 2a07:e340::2, 2a07:e340::3, 2a07:e340::4"
 
+# Encrypted-DNS providers by NAME. The fixed addresses above miss the ones browsers really
+# use: Chrome/Firefox/Windows look up e.g. cloudflare-dns.com and connect to whatever it
+# returns (104.16.248.249, not 1.1.1.1). So:
+#  - DOH_ZONES are always refused by SecBox DNS, with every sub-domain. A browser that cannot
+#    find its DoH server falls back to the system resolver, which is SecBox.
+#  - DOH_IP_HOSTS have their current addresses looked up daily ('secbox doh-refresh') and
+#    added to the firewall's doh4/doh6 sets. Only names that serve nothing but DNS belong
+#    here — never a name on a shared CDN front end (e.g. dns.google.com), or blocking its
+#    addresses would break ordinary websites.
+# Add your own names (one per line) in /etc/secbox/doh-hosts.txt; never-block addresses in
+# /etc/secbox/doh-ip-allow.txt.
+DOH_ZONES="cloudflare-dns.com one.one.one.one dns.google dns.google.com
+  dns.quad9.net dns9.quad9.net dns10.quad9.net dns11.quad9.net dns12.quad9.net
+  doh.opendns.com dns.opendns.com doh.familyshield.opendns.com doh.sandbox.opendns.com dns.umbrella.com
+  dns.adguard-dns.com family.adguard-dns.com unfiltered.adguard-dns.com
+  dns.adguard.com dns-family.adguard.com dns-unfiltered.adguard.com
+  dns.nextdns.io doh.cleanbrowsing.org dns.mullvad.net doh.mullvad.net
+  dns.controld.com freedns.controld.com doh.dns.sb dns.alidns.com doh.pub dns.pub
+  dns0.eu doh.libredns.gr dns.switch.ch dns.digitale-gesellschaft.ch doh.ffmuc.net
+  doh.applied-privacy.net odvr.nic.cz dns.twnic.tw doh.360.cn doh.xfinity.com
+  dns.avastdns.com"
+DOH_IP_HOSTS="cloudflare-dns.com mozilla.cloudflare-dns.com chrome.cloudflare-dns.com
+  security.cloudflare-dns.com family.cloudflare-dns.com one.one.one.one dns.google
+  dns.quad9.net dns10.quad9.net dns11.quad9.net doh.opendns.com doh.familyshield.opendns.com
+  dns.adguard-dns.com family.adguard-dns.com unfiltered.adguard-dns.com dns.nextdns.io
+  doh.cleanbrowsing.org dns.mullvad.net base.dns.mullvad.net adblock.dns.mullvad.net all.dns.mullvad.net
+  dns.controld.com freedns.controld.com doh.dns.sb dns.alidns.com doh.pub dns0.eu dns.avastdns.com"
+# Ordinary websites on the big shared networks: an address these return is never blocked,
+# even if a DoH name starts pointing at it.
+DOH_SHARED_CHECK="www.cloudflare.com cloudflare.com www.google.com google.com www.gstatic.com"
+DOH_MAX_ADDRS=8      # a DoH name with more addresses than this looks like a shared pool: skipped
+DOH_DIR="$STATE_DIR/doh"
+# Some providers (e.g. Avast "Real Site", dns.avastdns.com) publish no DNS record and build their
+# addresses into the app, so address blocking can't keep up. The inline IPS also drops TLS/QUIC
+# connections by server name (SNI), whatever address they go to.
+IPS_DOH_RULES=/etc/suricata/secbox-doh.rules
+IPS_DOH_SID=9200000
+UNBOUND_DOH="${SECBOX_UNBOUND_DOH:-/etc/unbound/secbox-doh.conf}"
+
+doh_extra_hosts() { [[ -s $ETC_DIR/doh-hosts.txt ]] || return 0
+  sed 's/#.*//' "$ETC_DIR/doh-hosts.txt" | tr 'A-Z' 'a-z' | tr -d ' \t\r' | grep -E '^[a-z0-9-]+(\.[a-z0-9-]+)+$' || true; }
+doh_zones()    { { printf '%s\n' $DOH_ZONES; doh_extra_hosts; } | sort -u; }
+doh_ip_hosts() { { printf '%s\n' $DOH_IP_HOSTS; doh_extra_hosts; } | sort -u; }
+# Addresses learned by doh-refresh, as an nft element list (", "-separated); empty if none.
+doh_learned() { [[ -s $DOH_DIR/learned$1 ]] && paste -sd, "$DOH_DIR/learned$1" | sed 's/,/, /g' || true; }
+doh_set_elems() { # 4|6 -> fixed + learned addresses
+  local fixed; [[ $1 == 4 ]] && fixed=$DOH4 || fixed=$DOH6
+  local l; l=$(doh_learned "$1"); echo "${fixed}${l:+, $l}"
+}
+
+# Ask Quad9 directly over DNS-over-TLS (SecBox's own resolver refuses these names on purpose).
+# Prints the addresses; fails only if no server answered.
+doh_lookup() { # name A|AAAA
+  local s out re
+  [[ $2 == A ]] && re='^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || re='^[0-9a-f]*:[0-9a-f:]+$'
+  for s in 9.9.9.9 149.112.112.112; do
+    out=$(dig +tls +time=4 +tries=1 @"$s" "$1" "$2" 2>/dev/null) || continue
+    grep -qE 'status: (NOERROR|NXDOMAIN)' <<<"$out" || continue
+    awk -v t="$2" '$4 == t {print tolower($5)}' <<<"$out" | grep -E "$re" || true
+    return 0
+  done
+  return 1
+}
+
+write_doh_ips_rules() { # -> 0 = file changed, 1 = unchanged
+  local tmp act="" i=0 z
+  [[ ${DOH_BLOCK:-yes} == yes && ${IPS_MODE:-off} == ips ]] && act=drop
+  [[ ${DOH_BLOCK:-yes} == yes && ${IPS_MODE:-off} == ids ]] && act=alert
+  tmp=$(mktemp)
+  { echo "# SecBox: encrypted-DNS provider names, matched on the TLS/QUIC server name."
+    echo "# Generated by 'secbox doh-refresh' from the DoH name list; do not edit."
+    if [[ -n $act ]]; then
+      for z in $(doh_zones); do
+        [[ $z =~ ^[a-z0-9.-]+$ ]] || continue
+        i=$((i+1))
+        printf '%s tls any any -> any any (msg:"SecBox DoH bypass: %s"; flow:to_server; tls.sni; dotprefix; content:".%s"; nocase; endswith; classtype:policy-violation; priority:3; sid:%d; rev:1;)\n' "$act" "$z" "$z" $((IPS_DOH_SID + i))
+        printf '%s quic any any -> any any (msg:"SecBox DoH bypass (QUIC): %s"; quic.sni; dotprefix; content:".%s"; nocase; endswith; classtype:policy-violation; priority:3; sid:%d; rev:1;)\n' "$act" "$z" "$z" $((IPS_DOH_SID + 500 + i))
+      done
+    fi
+  } >"$tmp"
+  if [[ -f $IPS_DOH_RULES ]] && cmp -s "$tmp" "$IPS_DOH_RULES"; then rm -f "$tmp"; return 1; fi
+  install -m 644 "$tmp" "$IPS_DOH_RULES"; rm -f "$tmp"; return 0
+}
+write_doh_zones() { # refuse every DoH provider name at DNS; restart unbound only if it changed
+  local tmp; tmp=$(mktemp)
+  { echo "# SecBox: encrypted-DNS (DoH/DoT) provider names, always refused so browsers and"
+    echo "# apps fall back to SecBox DNS. Generated by 'secbox doh-refresh' — add names in"
+    echo "# /etc/secbox/doh-hosts.txt, not here."
+    echo "server:"
+    doh_zones | awk '{printf "  local-zone: \"%s.\" always_nxdomain\n", $1}'
+  } >"$tmp"
+  if [[ -f $UNBOUND_DOH ]] && cmp -s "$tmp" "$UNBOUND_DOH"; then rm -f "$tmp"; return 0; fi
+  local old=""; [[ -f $UNBOUND_DOH ]] && { old=$(mktemp); cp -p "$UNBOUND_DOH" "$old"; }
+  install -m 644 "$tmp" "$UNBOUND_DOH"; rm -f "$tmp"
+  if ! unbound-checkconf >/dev/null 2>&1; then
+    warn "DoH name list rejected by unbound-checkconf; restoring previous"
+    if [[ -n $old ]]; then mv "$old" "$UNBOUND_DOH"; else rm -f "$UNBOUND_DOH"; fi
+    return 1
+  fi
+  rm -f "$old"
+  systemctl is-active --quiet unbound && systemctl restart unbound
+  return 0
+}
+
+# Cut connections devices already have open to blocked DoH addresses: the firewall accepts
+# established connections before it checks the DoH sets, and a browser keeps one DoH
+# connection open for hours.
+doh_cut_open() {
+  command -v conntrack >/dev/null || return 0
+  local src dst
+  conntrack -L -f ipv4 2>/dev/null | grep -oE "^.*src=${WG_NET4_PREFIX//./\\.}\.[0-9]+ dst=[0-9.]+" |
+    grep -oE 'src=[0-9.]+ dst=[0-9.]+' | sort -u | while read -r src dst; do
+      nft get element inet secbox doh4 "{ ${dst#dst=} }" >/dev/null 2>&1 &&
+        conntrack -D -s "${src#src=}" -d "${dst#dst=}" >/dev/null 2>&1 || true
+    done
+  return 0
+}
+
+cmd_doh_refresh() {
+  need_root doh-refresh; load_env
+  [[ $# -eq 0 || ( $# -eq 1 && $1 == --quiet ) ]] || die "usage: secbox doh-refresh [--quiet]"
+  local quiet=${1:-} h t f out shared ok n first=no
+  install -d -m 700 "$DOH_DIR" "$DOH_DIR/hosts"
+  [[ -f $DOH_DIR/learned4 ]] || first=yes
+  write_doh_zones || true
+  if [[ $IPS_MODE != off ]] && write_doh_ips_rules; then   # name list changed: reload IPS rules (no download)
+    ips_rules_update --offline >/dev/null 2>&1 || warn "could not load the DoH server-name rules into the IPS"
+  fi
+
+  # addresses shared with ordinary websites (never block), plus the admin's exceptions
+  shared=$(for h in $DOH_SHARED_CHECK; do doh_lookup "$h" A || true; doh_lookup "$h" AAAA || true; done
+           if [[ -s $ETC_DIR/doh-ip-allow.txt ]]; then sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$ETC_DIR/doh-ip-allow.txt"; fi)
+
+  local hosts failed="" skipped=""; hosts=$(doh_ip_hosts)
+  for h in $hosts; do
+    out=""; ok=0
+    for t in A AAAA; do
+      f=$(doh_lookup "$h" "$t") && { ok=1; out+="$f"$'\n'; }
+    done
+    if (( ! ok )); then failed+="$h "; continue; fi     # keep its last known addresses
+    out=$(sed '/^$/d' <<<"$out" | sort -u)
+    n=$(grep -c . <<<"$out" || true)
+    if (( n > DOH_MAX_ADDRS )); then skipped+="$h($n) "; out=""; fi
+    [[ -n $shared && -n $out ]] && out=$(grep -vxFf <(printf '%s\n' "$shared") <<<"$out" || true)
+    printf '%s\n' "$out" | sed '/^$/d' >"$DOH_DIR/hosts/$h"
+  done
+  # forget names no longer on the list
+  for f in "$DOH_DIR"/hosts/*; do [[ -e $f ]] || continue; grep -qx "$(basename "$f")" <<<"$hosts" || rm -f "$f"; done
+
+  local new4 new6 old4 old6 added removed
+  new4=$(cat "$DOH_DIR"/hosts/* 2>/dev/null | grep -v : | sort -u || true)
+  new6=$(cat "$DOH_DIR"/hosts/* 2>/dev/null | grep : | sort -u || true)
+  old4=$(cat "$DOH_DIR/learned4" 2>/dev/null || true); old6=$(cat "$DOH_DIR/learned6" 2>/dev/null || true)
+  added=$(comm -13 <(printf '%s\n' "$old4" "$old6" | sed '/^$/d' | sort) <(printf '%s\n' "$new4" "$new6" | sed '/^$/d' | sort) | paste -sd' ')
+  removed=$(comm -23 <(printf '%s\n' "$old4" "$old6" | sed '/^$/d' | sort) <(printf '%s\n' "$new4" "$new6" | sed '/^$/d' | sort) | paste -sd' ')
+  printf '%s\n' "$new4" | sed '/^$/d' >"$DOH_DIR/learned4"
+  printf '%s\n' "$new6" | sed '/^$/d' >"$DOH_DIR/learned6"
+  date -u '+%F %T UTC' >"$DOH_DIR/last-refresh"
+
+  # apply to the live firewall without reloading it (the firewall seal covers rules, not sets)
+  if [[ $DOH_BLOCK == yes ]] && nft list set inet secbox doh4 >/dev/null 2>&1; then
+    local tx; tx=$(mktemp)
+    { echo "flush set inet secbox doh4"; echo "add element inet secbox doh4 { $(doh_set_elems 4) }"
+      echo "flush set inet secbox doh6"; echo "add element inet secbox doh6 { $(doh_set_elems 6) }"; } >"$tx"
+    if ! nft -f "$tx" 2>/dev/null; then
+      warn "could not update the DoH sets in place; rebuilding the firewall"; cmd_firewall --quiet
+    fi
+    rm -f "$tx"
+    doh_cut_open
+  fi
+
+  local by_host; by_host=$(for f in "$DOH_DIR"/hosts/*; do [[ -s $f ]] && echo "  $(basename "$f"): $(paste -sd' ' "$f")"; done)
+  logger -t secbox "doh-refresh: $(wc -l <"$DOH_DIR/learned4") v4 + $(wc -l <"$DOH_DIR/learned6") v6 learned; added: ${added:-none}; removed: ${removed:-none}; failed: ${failed:-none}; skipped: ${skipped:-none}" || true
+  if [[ $first == no && -n "$added$removed" ]]; then
+    notify "SecBox $(host): encrypted-DNS block list changed" low "shield" \
+      "DoH provider addresses changed and are blocked/unblocked automatically.${added:+ Added: $added.}${removed:+ Removed: $removed.}"
+  fi
+  if [[ $quiet != --quiet ]]; then
+    echo "$by_host"
+    info "Encrypted-DNS block: $(wc -l <"$DOH_DIR/learned4") IPv4 + $(wc -l <"$DOH_DIR/learned6") IPv6 provider addresses learned (plus the fixed list); $(doh_zones | wc -l) provider names refused at DNS"
+    [[ -n $added ]] && echo "  added:   $added"
+    [[ -n $removed ]] && echo "  removed: $removed"
+    [[ -n $failed ]] && echo "  lookup failed (kept last known): $failed"
+    [[ -n $skipped ]] && echo "  skipped, too many addresses (shared pool?): $skipped"
+  fi
+  return 0
+}
+
 render_firewall() {
   local ssh_rules="" iso_rule="" q4="" q6="" d ip doh_rules="" ips_chain=""
   for d in ${QUARANTINE//,/ }; do
@@ -264,9 +463,12 @@ render_firewall() {
   if [[ $DOH_BLOCK == yes ]]; then
     doh_rules="
     # Block DNS-filter bypass via public resolvers: DoH/DoT/DoQ and plain DNS on alternate
-    # ports (e.g. OpenDNS 5353, Quad9 9953) — devices may not talk to these addresses at all
-    iifname \"wg0\" ip daddr @doh4 drop
-    iifname \"wg0\" ip6 daddr @doh6 drop"
+    # ports (e.g. OpenDNS 5353, Quad9 9953) — devices may not talk to these addresses at all.
+    # Attempts are logged (rate-limited) so the hourly monitor can name the device.
+    iifname \"wg0\" ip daddr @doh4 limit rate 30/minute log prefix \"secbox-doh: \" level info
+    iifname \"wg0\" ip daddr @doh4 counter drop
+    iifname \"wg0\" ip6 daddr @doh6 limit rate 30/minute log prefix \"secbox-doh: \" level info
+    iifname \"wg0\" ip6 daddr @doh6 counter drop"
   fi
   if [[ $IPS_MODE != off && ${1:-} != --no-ips ]]; then
     ips_chain="
@@ -321,12 +523,12 @@ table inet secbox {
     elements = { $q6 \}}
   }
   set doh4 {
-    type ipv4_addr; flags interval;
-    elements = { ${DOH4} }
+    type ipv4_addr; flags interval; auto-merge;
+    elements = { $(doh_set_elems 4) }
   }
   set doh6 {
-    type ipv6_addr; flags interval;
-    elements = { ${DOH6} }
+    type ipv6_addr; flags interval; auto-merge;
+    elements = { $(doh_set_elems 6) }
   }
 
   set private4 {
@@ -422,6 +624,7 @@ EOF
 }
 
 cmd_firewall() {
+  opts_only "--quiet" "$@"
   need_root firewall; load_env
   local tmp; tmp=$(mktemp)
   render_firewall >"$tmp"
@@ -507,6 +710,7 @@ protected_domains() { # names SecBox itself depends on; never blocked
 }
 
 cmd_blocklist_update() {
+  opts_only "--quiet" "$@"
   need_root blocklist-update; load_env
   local tmpd raw domains new count u failed=0
   tmpd=$(mktemp -d); raw="$tmpd/raw"; domains="$tmpd/domains"; new="$tmpd/blocklist.conf"
@@ -641,8 +845,20 @@ backup_paths_ok() { # tarball
   return 0
 }
 
+backup_email() { # file -> offsite copy by email (ciphertext only; the passphrase never leaves the server)
+  email_report "SecBox $(host): encrypted backup (offsite copy) $(date -u +%F)" \
+"Attached: SecBox's encrypted settings backup (WireGuard, SecBox, DNS, firewall, SSH settings and keys).
+
+It is encrypted with AES-256 using your BACKUP PASSPHRASE, which is NOT in this email. Without the
+passphrase the file is useless to anyone; without the file and the passphrase you cannot restore.
+
+Keep this email. To restore onto a new server (see README, section 13):
+  gpg -d $(basename "$1") | sudo tar -C / -xzf -
+  sudo bash secbox-install.sh" "" "$1"
+}
 cmd_backup() {
   need_root backup; load_env
+  [[ $# -le 1 && ${1:-} =~ ^(|--export|--quiet|--email)$ ]] || die "usage: secbox backup [--export|--email|--quiet]"
   install -d -m 700 "$BACKUP_DIR"
   [[ -s $ETC_DIR/backup.key ]] || { warn "backup key $ETC_DIR/backup.key missing"; return 1; }
   local f p paths=()
@@ -663,6 +879,9 @@ cmd_backup() {
     install -m 600 -o "$ADMIN_USER" -g "$ADMIN_USER" "$f" "/home/$ADMIN_USER/"
     echo "exported to /home/$ADMIN_USER/$(basename "$f")"
     echo "download: scp -P $SSH_PORT $ADMIN_USER@$SERVER_ENDPOINT:$(basename "$f") ."
+  elif [[ ${1:-} == --email ]]; then
+    email_ready || die "email is not set up (see: sudo secbox email status)"
+    backup_email "$f" && info "Encrypted backup emailed to $RESEND_TO" || die "email failed (see: journalctl -t secbox | grep email)"
   else
     [[ ${1:-} == --quiet ]] || info "Encrypted backup written: $f"
   fi
@@ -682,7 +901,7 @@ MODLOCK_PRELOAD="wireguard veth nf_conntrack_netlink nfnetlink_queue nft_queue n
 
 seal_paths() { # files whose unexpected change means tampering
   local p
-  for p in /usr/local/sbin/secbox /usr/local/sbin/secbox-panel /usr/local/sbin/secbox-e8 /usr/local/sbin/secbox-login-alert \
+  for p in /usr/local/sbin/secbox /usr/local/sbin/secbox-panel /usr/local/sbin/secbox-e8 /usr/local/sbin/secbox-vulnscan /usr/local/sbin/secbox-login-alert \
            /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/sudoers /etc/sudoers.d/* \
            /etc/pam.d/sshd /etc/pam.d/login /etc/pam.d/sudo /etc/pam.d/su /etc/pam.d/common-* \
            /etc/passwd /etc/group /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys \
@@ -760,7 +979,8 @@ tamper_check() { # prints one line per unexpected change; silently accepts verif
     esac
   done
   if [[ -z $report ]]; then
-    (( pending )) && { seal_create; logger -t secbox "tamper seal refreshed after verified package update" || true; }
+    # (read-only callers such as vulnscan only report; they never refresh the seal)
+    (( pending )) && [[ ${TAMPER_READONLY:-} != 1 ]] && { seal_create; logger -t secbox "tamper seal refreshed after verified package update" || true; }
     return 0
   fi
   printf 'TAMPER ALERT - %s' "$(sort <<<"${report%$'\n'}" | head -12)"
@@ -770,7 +990,8 @@ tamper_check() { # prints one line per unexpected change; silently accepts verif
 
 fw_fingerprint() {
   local c
-  for c in input forward output postrouting ips_inline; do nft list chain inet secbox "$c" 2>/dev/null; done | sha256sum | cut -c1-64
+  # -s (stateless): leave out packet counters and rate-limit state, which change with traffic
+  for c in input forward output postrouting ips_inline; do nft -s list chain inet secbox "$c" 2>/dev/null; done | sha256sum | cut -c1-64
 }
 fw_seal() { install -d -m 700 "$STATE_DIR"; fw_fingerprint >"$FW_SEAL"; chmod 600 "$FW_SEAL"; }
 fw_check() { # firewall changed by anything other than 'secbox firewall' -> restore it
@@ -830,6 +1051,9 @@ journal_verify() { # Forward-Secure-Sealed journal: proves logs were not edited 
   for f in "$dir"/system*.journal; do
     [[ -f $f ]] || continue
     out=$(journalctl --verify --verify-key="$key" --file "$f" 2>&1) && continue
+    # the active file can be caught mid-seal (journald writes a tag every sealing interval):
+    # check it once more before calling it tampering; real edits fail every time
+    sleep 3; out=$(journalctl --verify --verify-key="$key" --file "$f" 2>&1) && continue
     # systemd 25x-26x bug: a file rotated within one sealing interval fails only the epoch
     # *continuity* check although every entry tag verifies. Anything else is real tampering.
     if has 'Epoch sequence not continuous' <<<"$out" && ! has -iE 'tag failed|hash|invalid object' <<<"$out"; then continue; fi
@@ -843,16 +1067,18 @@ cmd_seal() {
   need_root seal; load_env
   case ${1:-} in
     --check|check)
+      case ${2:-} in "") ;; --read-only) TAMPER_READONLY=1 ;; *) die "usage: secbox tamper-check [--read-only]" ;; esac
       local out; out=$(tamper_check; peer_check)
       if [[ -n $out ]]; then echo "$out"; return 1; fi
       info "No tampering detected (protected files, startup entries, SUID programs, root accounts, VPN peers)."
       ;;
-    *)
+    "")
       with_lock
       seal_create; fw_seal
       logger -t secbox "tamper seal re-created by $(logname 2>/dev/null || echo root)" || true
       info "Tamper seal created: $(grep -c '^F ' "$SEAL_FILE") files, $(grep -c '^U ' "$SEAL_FILE") startup entries, $(grep -c '^S ' "$SEAL_FILE") SUID/SGID programs."
       ;;
+    *) die "usage: secbox seal   |   secbox tamper-check [--read-only]" ;;
   esac
 }
 
@@ -983,6 +1209,7 @@ e8_facts() { # machine-readable gateway results for the business assessment (sec
   v=gap; [[ -z $(desktop_apps) ]] && v=ok; echo "hardening=$v"
 }
 cmd_e8() {
+  opts_only "--facts --quiet --notify" "$@"
   need_root e8; load_env
   [[ ${1:-} == --facts ]] && { e8_facts; return 0; }
   local out; out=$(e8_report); echo "$out" >"$STATE_DIR/e8-last.txt"
@@ -1081,6 +1308,7 @@ collect_issues() {
 }
 
 cmd_health() {
+  opts_only "--quiet" "$@"
   need_root health; load_env
   install -d -m 700 "$STATE_DIR"
   local now last
@@ -1098,6 +1326,7 @@ cmd_health() {
 }
 
 cmd_daily() {
+  opts_only "--quiet" "$@"
   need_root daily; load_env
   install -d -m 700 "$STATE_DIR"
   local report="" rc=0 summary prio=default now active=0 ts banned reboot
@@ -1143,6 +1372,24 @@ cmd_daily() {
   banned=$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Total banned/{gsub(/[ \t]/,"",$2); print $2}')
   report+="SSH attackers banned (total): ${banned:-0}"$'\n'
   report+="Blocklist: $(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo '?') domains"$'\n'
+  if [[ $DOH_BLOCK == yes ]]; then
+    cmd_doh_refresh --quiet >/dev/null 2>&1 || true
+    report+="Encrypted-DNS providers blocked: $(cat "$DOH_DIR/learned4" "$DOH_DIR/learned6" 2>/dev/null | wc -l) learned addresses + fixed list"$'\n'
+  fi
+  if [[ -x $VULN ]]; then   # security updates near/over their Essential Eight deadline (48h if exploited)
+    "$VULN" feeds >/dev/null 2>&1 || true
+    local due; due=$("$VULN" scan --pending-only 2>/dev/null | cut -f2 | head -8 || true)
+    [[ -n $due ]] && { report+="SECURITY UPDATES OVERDUE / DUE SOON:"$'\n'"$due"$'\n'; prio=high; }
+    if [[ -n $due && ${VULN_AUTOFIX:-off} == safe ]]; then   # don't wait for the weekly run
+      cmd_vulnscan run --notify --quiet >/dev/null 2>&1 || true
+      due=$("$VULN" scan --pending-only 2>/dev/null | cut -f2 | head -8 || true)
+      report+="Auto-fix ran: $([[ -n $due ]] && echo "still due:"$'\n'"$due" || echo "all due updates installed")"$'\n'
+    fi
+    report+="Vulnerabilities (last weekly scan): $("$VULN" report --summary 2>/dev/null || echo 'no scan yet')"
+    report+=$'\n'
+  fi
+  local byp; byp=$(dns_bypass_recent 24)
+  [[ -n $byp ]] && { report+="DNS BYPASS (24h): $byp"$'\n'; prio=high; }
   reboot=no; [[ -f /var/run/reboot-required ]] && reboot=yes
   report+="Reboot pending: $reboot | Disk: $(df --output=pcent / | tail -1 | tr -d ' ') | Up: $(uptime -p | sed 's/^up //')"$'\n'
   [[ -f $STATE_DIR/lynis-score ]] && report+="Hardening score (Lynis): $(cat "$STATE_DIR/lynis-score")/100"$'\n'
@@ -1155,10 +1402,12 @@ cmd_daily() {
 
   echo "$report" >"$STATE_DIR/daily-last.txt"
   notify "SecBox $(host): daily security report" "$prio" "shield" "$report"
+  email_report "SecBox $(host): daily security report" "$report" || true
   [[ ${1:-} == --quiet ]] || echo "$report"
 }
 
 cmd_audit() {
+  opts_only "--notify" "$@"
   need_root audit; load_env
   command -v lynis >/dev/null || die "lynis not installed"
   info "Running Lynis security audit (1-3 minutes)..."
@@ -1181,7 +1430,13 @@ cmd_weekly() {
   [[ $IPS_MODE != off ]] && { ips_rules_update >/dev/null 2>&1 || notify "SecBox $(host): IPS rule update failed" default "warning" "Run: sudo secbox ips update"; }
   cmd_audit --notify >/dev/null 2>&1 || true
   cmd_backup_test >/dev/null 2>&1 || true
+  if [[ ${BACKUP_EMAIL:-yes} == yes ]] && email_ready; then   # offsite copy (Essential Eight: backups stored separately)
+    local nb; nb=$(ls -1t "$BACKUP_DIR"/secbox-*.gpg 2>/dev/null | head -1)
+    [[ -n $nb ]] && { backup_email "$nb" || true; }
+  fi
   cmd_e8 --notify >/dev/null 2>&1 || true
+  email_report "SecBox $(host): weekly Essential Eight gateway check" "$(cmd_e8 2>&1 | sed 's/\x1b\[[0-9;]*m//g')" || true
+  cmd_vulnscan run --notify --quiet || notify "SecBox $(host): vulnerability scan failed" default "warning" "Run: sudo secbox vulnscan run"
   if command -v debsums >/dev/null; then   # binaries that differ from what Ubuntu shipped
     local bad; bad=$(nice -n 15 debsums -c 2>/dev/null | head -20 || true)
     echo "$bad" >"$STATE_DIR/debsums-last.txt"
@@ -1207,7 +1462,11 @@ cmd_status() {
   printf '  %-28s %s\n' "Device isolation:" "$CLIENT_ISOLATION"
   printf '  %-28s %s\n' "Privacy level:" "$PRIVACY_LEVEL"
   printf '  %-28s %s\n' "Intrusion prevention:" "$IPS_MODE"
-  printf '  %-28s %s\n' "Encrypted-DNS bypass block:" "$DOH_BLOCK"
+  printf '  %-28s %s\n' "Encrypted-DNS bypass block:" "$DOH_BLOCK$([[ $DOH_BLOCK == yes ]] && echo " ($(cat "$DOH_DIR/learned4" "$DOH_DIR/learned6" 2>/dev/null | wc -l) provider addresses learned, refreshed $(cat "$DOH_DIR/last-refresh" 2>/dev/null || echo never))")"
+  printf '  %-28s %s\n' "Vulnerabilities:" "$([[ -x $VULN ]] && "$VULN" report --summary 2>/dev/null || echo 'no scan yet: sudo secbox vulnscan run')"
+  printf '  %-28s %s\n' "Vulnerability auto-fix:" "$(vuln_autofix_state)"
+  printf '  %-28s %s\n' "Email reports:" "$(email_ready && echo "on -> $RESEND_TO (last: $(cat "$STATE_DIR/email-last" 2>/dev/null || echo 'none yet'); offsite backup weekly: ${BACKUP_EMAIL:-yes})" || echo off)"
+  printf '  %-28s %s\n' "DNS bypass alerts (7 days):" "$(b=$(dns_bypass_recent 168 || true); echo "${b:-none}")"
   printf '  %-28s %s\n' "Upload alert threshold:" "${UPLOAD_ALERT_MB} MB/hour (auto-quarantine: $AUTO_QUARANTINE)"
   printf '  %-28s %s\n' "Quarantined devices:" "${QUARANTINE:-none}"
   printf '  %-28s %s\n' "Blocked domains:" "$(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo '?')"
@@ -1246,6 +1505,7 @@ PROTECTION
   ssh-vpn-only on|confirm|off   Close SSH to the internet (10-minute auto-undo safety net)
   isolation on|off        Block/allow VPN devices talking to each other
   blocklist-update        Refresh malware/ad/tracker DNS blocklists now
+  doh-refresh             Re-learn encrypted-DNS (DoH) provider addresses and block them (runs daily)
   allow <domain>          Never block this domain
   block <domain>          Always block this domain
 
@@ -1265,7 +1525,7 @@ DATA FLOW & LEAK PREVENTION
   release <device>        Restore a quarantined device
   privacy [standard|strict|max]   Tracker/telemetry blocking level
   ips [status|alerts|update|ips|ids|off]   Intrusion prevention (Suricata)
-  set <KEY> <value>       UPLOAD_ALERT_MB, AUTO_QUARANTINE, DOH_BLOCK, DNS_LOGGING, SMTP_BLOCK, MODULE_LOCK
+  set <KEY> <value>       UPLOAD_ALERT_MB, AUTO_QUARANTINE, DOH_BLOCK, DNS_LOGGING, SMTP_BLOCK, MODULE_LOCK, VULN_AUTOFIX, RESEND_TO, RESEND_FROM
 
 SELF-PROTECTION
   tamper-check            Check for tampering (keys, cron, startup, SUID, root accounts, VPN peers)
@@ -1274,6 +1534,9 @@ SELF-PROTECTION
 
 ESSENTIAL EIGHT (ACSC)
   e8                      Essential Eight compliance report for this gateway
+  vulnscan [run|report [--export]|fix <id>|--severity S|--all-safe [--dry-run]|confirm|history|keys|autofix on|off|status]
+                          Vulnerability finder for THIS server (CVEs, updates, kernel, SSH, accounts, files)
+  email status|key|test   Email reports through Resend (set RESEND_TO first)
   e8-assess ...           Business Essential Eight assessment (easiest: sudo secbox panel)
   mfa enable|status       SSH multi-factor: key + authenticator code (auto-reverts unless confirmed)
   backup-test             Prove the newest backup restores (also runs weekly)
@@ -1336,7 +1599,115 @@ cmd_flowguard() {
     fi
   done < <(wg show wg0 transfer)
   dns_tunnel_scan || true
+  dns_bypass_scan || true
   ips_alert_scan || true
+}
+
+# DNS bypass: a device that resolves names somewhere other than SecBox escapes the filter
+# (e.g. a browser set to "secure DNS: Cloudflare"). Three signs, checked every hour:
+#  1. it tried to reach a known encrypted-DNS address (the firewall blocked and logged it)
+#  2. the IPS saw it open TLS to an encrypted-DNS name, i.e. the block MISSED an address
+#  3. it moved real traffic but hardly any of its lookups reached SecBox
+# Each sign alerts once per device, then waits DNS_BYPASS_REPEAT_H hours.
+DNS_BYPASS_MB=${DNS_BYPASS_MB:-5}                    # traffic in the hour that should come with lookups
+DNS_BYPASS_MIN_LOOKUPS=${DNS_BYPASS_MIN_LOOKUPS:-5}  # fewer lookups than this = suspicious
+DNS_BYPASS_REPEAT_H=${DNS_BYPASS_REPEAT_H:-6}
+DNS_HIDDEN_MIN_NAMES=${DNS_HIDDEN_MIN_NAMES:-30}     # server names needed before judging
+DNS_HIDDEN_PCT=${DNS_HIDDEN_PCT:-30}                 # under this % looked up via SecBox = hidden lookups
+bypass_alert() { # device sign priority message
+  local stamp="$TRAFFIC_DIR/$1.bypass-$2" now; now=$(date +%s)
+  if [[ -f $stamp ]] && (( now - $(cat "$stamp") < DNS_BYPASS_REPEAT_H * 3600 )); then return 0; fi
+  echo "$now" >"$stamp"
+  logger -t secbox "dns bypass: $1 $4" || true
+  echo "$(date '+%F %H:%M') $1: dns bypass: $4" >>"$TRAFFIC_DIR/anomalies.log"
+  notify "SecBox $(host): $1 is bypassing SecBox DNS" "$3" "warning,mag" \
+    "$1 $4"$'\n'"On that device, set the browser's 'secure DNS' / 'DNS over HTTPS' to off or automatic. Details: sudo secbox traffic $1"
+}
+dns_bypass_recent() { # hours -> "pc(2) phone(1)" from the anomaly log, or nothing
+  local cut; cut=$(date -d "-$1 hours" '+%F %H:%M')
+  awk -v c="$cut" '$0 >= c && / dns bypass: / {sub(/:$/, "", $3); n[$3]++} END {for (d in n) printf "%s(%d) ", d, n[d]}' \
+    "$TRAFFIC_DIR/anomalies.log" 2>/dev/null | sed 's/ $//'
+}
+is_doh_name() { # sni -> true if it is (under) a DoH provider name
+  local z; for z in $(doh_zones); do [[ $1 == "$z" || $1 == *".$z" ]] && return 0; done; return 1; }
+dns_bypass_scan() {
+  install -d -m 700 "$TRAFFIC_DIR"
+  local f name ip cnt sni now since last ts up down mb
+  declare -A DEV BLK LOOK SEEN
+  for f in "$CLIENT_DIR"/*.conf; do
+    [[ -e $f ]] || continue
+    name=$(basename "$f" .conf); ip=$(dev_ip4 "$name"); [[ -n $ip ]] && DEV[$ip]=$name
+    ip=$(dev_ip6 "$name"); [[ -n $ip ]] && DEV[$ip]=$name
+  done
+  (( ${#DEV[@]} )) || return 0
+  # 1. blocked attempts: by address (firewall log) and by server name (IPS rules sid 9200xxx)
+  while read -r cnt ip; do [[ -n ${DEV[$ip]:-} ]] && BLK[$ip]=$cnt; done < <(
+    { journalctl -q -k --since -1h -o cat 2>/dev/null | grep -F 'secbox-doh: ' | grep -oE ' SRC=[0-9a-f.:]+' | cut -d= -f2 || true
+      if [[ $IPS_MODE != off && -f $EVE ]]; then
+        { tail -n 200000 "$EVE" || true; } | jq -Rr --arg s "$(date -u -d '-1 hour' '+%Y-%m-%dT%H:%M:%S')" 'fromjson?
+          | select(.event_type=="alert" and .timestamp >= $s and .alert.signature_id >= '"$IPS_DOH_SID"' and .alert.signature_id < '"$((IPS_DOH_SID+1000))"') | .src_ip' 2>/dev/null || true
+      fi; } | sort | uniq -c || true)
+  for ip in "${!BLK[@]}"; do
+    bypass_alert "${DEV[$ip]}" blocked default \
+      "tried to use encrypted DNS ${BLK[$ip]} time(s) in the last hour. SecBox blocked it, so the device falls back to SecBox DNS — but an app or browser on it is set to bypass the filter."
+  done
+  # 2. encrypted DNS that got through (TLS to a provider name, seen by the IPS)
+  if [[ $IPS_MODE != off && -f $EVE ]]; then
+    since=$(date -u -d '-1 hour' '+%Y-%m-%dT%H:%M:%S')
+    while read -r ip sni; do
+      [[ -n ${DEV[$ip]:-} && -z ${SEEN[$ip]:-} ]] || continue
+      is_doh_name "$sni" || continue
+      SEEN[$ip]=1
+      bypass_alert "${DEV[$ip]}" leaked high \
+        "connected to encrypted DNS ($sni) and it was NOT blocked: its lookups are skipping SecBox's filter. Run: sudo secbox doh-refresh  (then check: sudo secbox selftest)"
+    done < <({ tail -n 200000 "$EVE" || true; } | jq -Rrs --arg s "$since" '
+               [split("\n")[] | fromjson? | select(.timestamp >= $s)] as $ev
+               | ([$ev[] | select(.event_type=="alert" and .alert.action=="blocked") | .flow_id] | map({key: tostring, value: 1}) | from_entries) as $dropped
+               | $ev[] | select(.event_type=="tls" and (.tls.sni // "") != "" and ($dropped[.flow_id|tostring] | not))
+               | "\(.src_ip) \(.tls.sni | ascii_downcase)"' 2>/dev/null | sort -u || true)
+  fi
+  [[ $DNS_LOGGING == yes ]] || return 0
+  # 3. hidden lookups: the device opens encrypted connections to many server names it never
+  #    asked SecBox for (e.g. an antivirus "secure DNS" or a resolver SecBox doesn't know yet).
+  #    Names from the last 6h vs SecBox lookups from the last 24h (covers DNS caching).
+  if [[ $IPS_MODE != off && -f $EVE ]]; then
+    local looked sn nm hit pct tot
+    since=$(date -u -d '-6 hours' '+%Y-%m-%dT%H:%M:%S')
+    looked=$(journalctl -q -u unbound --since -24h -o cat 2>/dev/null | awk '$2=="info:" && NF>=5 {print $3, tolower($4)}' | sed 's/\.$//' | sort -u || true)
+    declare -A SNIS
+    while read -r ip sn; do [[ -n ${DEV[$ip]:-} ]] && SNIS[${DEV[$ip]}]+="$sn "; done < <({ tail -n 300000 "$EVE" || true; } |
+      jq -Rr --arg s "$since" 'fromjson? | select(.event_type=="tls" and .timestamp >= $s and (.tls.sni // "") != "") | "\(.src_ip) \(.tls.sni | ascii_downcase)"' 2>/dev/null | sort -u || true)
+    local mine
+    for name in "${!SNIS[@]}"; do
+      mine=$(awk -v a="$(dev_ip4 "$name")" -v b="$(dev_ip6 "$name")" '$1==a || ($1==b && b!="") {print $2}' <<<"$looked" | sort -u)
+      tot=0; hit=0
+      for nm in $(printf '%s\n' ${SNIS[$name]} | sort -u); do
+        tot=$((tot+1)); has -xF "$nm" <<<"$mine" && hit=$((hit+1))
+      done
+      (( tot >= DNS_HIDDEN_MIN_NAMES )) || continue
+      pct=$(( hit * 100 / tot ))
+      (( pct < DNS_HIDDEN_PCT )) && bypass_alert "$name" hidden high \
+        "connected to $tot server names in the last 6 hours but looked up only $hit of them ($pct%) through SecBox. Something on it (antivirus 'secure DNS', a browser setting or another VPN) is resolving names privately. Check: sudo secbox traffic $name 6"
+    done
+  fi
+  # 4. traffic without lookups
+  while read -r cnt ip; do LOOK[$ip]=$cnt; done < <(
+    journalctl -q -u unbound --since -1h -o cat 2>/dev/null |
+      grep -oE 'info: ([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9a-f]*:[0-9a-f:]+) ' | awk '{print $2}' | sort | uniq -c || true)
+  now=$(date +%s)
+  for ip in "${!DEV[@]}"; do
+    [[ $ip == *:* ]] && continue                       # one check per device (IPv4 key)
+    name=${DEV[$ip]}; last=$(tail -n 1 "$TRAFFIC_DIR/$name.csv" 2>/dev/null) || continue
+    IFS=, read -r ts up down <<<"$last"
+    [[ -n $ts ]] && (( now - ts < 7200 )) || continue  # needs a fresh hourly sample
+    mb=$(( (up + down) / MB ))
+    cnt=$(( ${LOOK[$ip]:-0} + ${LOOK[$(dev_ip6 "$name")]:-0} ))
+    if (( mb >= DNS_BYPASS_MB && cnt < DNS_BYPASS_MIN_LOOKUPS )); then
+      bypass_alert "$name" nolookups high \
+        "moved ${mb} MB in the last hour but only $cnt DNS lookup(s) reached SecBox. It is probably resolving names somewhere else, outside SecBox's filter."
+    fi
+  done
+  return 0
 }
 
 # DNS tunnelling: malware/exfiltration tools hide data in long random sub-domain lookups
@@ -1552,11 +1923,13 @@ ips_alert_scan() { # notify about new serious IPS events since last scan
   notify "SecBox $(host): intrusion prevention events" high "shield,no_entry" "$msg"
 }
 
-ips_rules_update() {
+ips_rules_update() { # [--offline]  (--offline: rebuild from the cached rule sources, no download)
   command -v suricata-update >/dev/null || { warn "suricata-update not installed"; return 1; }
+  [[ -z ${1:-} || $1 == --offline ]] || die "usage: ips_rules_update [--offline]"
   if [[ $IPS_MODE == ips ]]; then cp /etc/secbox/ips-drop.conf /etc/suricata/drop.conf
   else : >/etc/suricata/drop.conf; fi
-  suricata-update --quiet --drop-conf /etc/suricata/drop.conf || return 1
+  write_doh_ips_rules || true
+  suricata-update --quiet ${1:-} --local "$IPS_DOH_RULES" --drop-conf /etc/suricata/drop.conf || return 1
   systemctl reload secbox-ips 2>/dev/null || systemctl restart secbox-ips
 }
 
@@ -1616,13 +1989,18 @@ cmd_set() {
   case $k in
     UPLOAD_ALERT_MB) [[ $v =~ ^[0-9]+$ && $v -ge 10 ]] || die "UPLOAD_ALERT_MB must be a number >= 10" ;;
     CT_LIMIT_PER_DEVICE) [[ $v =~ ^[0-9]+$ && $v -ge 256 && $v -le 65536 ]] || die "CT_LIMIT_PER_DEVICE must be a number from 256 to 65536" ;;
-    AUTO_QUARANTINE|DOH_BLOCK|DNS_LOGGING|MODULE_LOCK|SMTP_BLOCK) [[ $v == yes || $v == no ]] || die "$k must be yes or no" ;;
-    *) die "settable: UPLOAD_ALERT_MB <n> | CT_LIMIT_PER_DEVICE <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no)" ;;
+    AUTO_QUARANTINE|DOH_BLOCK|DNS_LOGGING|MODULE_LOCK|SMTP_BLOCK|BACKUP_EMAIL) [[ $v == yes || $v == no ]] || die "$k must be yes or no" ;;
+    RESEND_TO) [[ $v =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(,[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}){0,4}$ ]] || die "RESEND_TO must be 1-5 email addresses, comma-separated" ;;
+    VULN_AUTOFIX) [[ $v == safe || $v == off ]] || die "VULN_AUTOFIX must be safe or off (risky fixes are never automatic)" ;;
+    RESEND_FROM) [[ $v =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "RESEND_FROM must be one email address on a domain verified in Resend" ;;
+    *) die "settable: UPLOAD_ALERT_MB <n> | CT_LIMIT_PER_DEVICE <n> | AUTO_QUARANTINE | DOH_BLOCK | DNS_LOGGING | MODULE_LOCK | SMTP_BLOCK  (yes|no) | RESEND_TO <emails> | RESEND_FROM <email> | VULN_AUTOFIX safe|off | BACKUP_EMAIL yes|no" ;;
   esac
   set_env "$k" "$v"; load_env
   case $k in
-    DOH_BLOCK|SMTP_BLOCK|CT_LIMIT_PER_DEVICE) cmd_firewall --quiet ;;
+    DOH_BLOCK|SMTP_BLOCK|CT_LIMIT_PER_DEVICE) cmd_firewall --quiet
+      [[ $k == DOH_BLOCK && $IPS_MODE != off ]] && { write_doh_ips_rules && ips_rules_update --offline >/dev/null 2>&1 || true; } ;;
     DNS_LOGGING) apply_dns_logging ;;
+    VULN_AUTOFIX) rm -f "$VULN_AUTOFIX_PAUSED"; vuln_log "automatic fixing set to $v" ;;
     MODULE_LOCK) [[ $v == yes ]] && echo "Takes effect at the next reboot (kernel module loading is then locked until the following reboot)."
                  [[ $v == no && $(sysctl -n kernel.modules_disabled) == 1 ]] && echo "Module loading stays locked until the next reboot." ;;
   esac
@@ -1675,7 +2053,24 @@ t_backup()  { [[ -n $(find "$BACKUP_DIR" -name '*.gpg' -mtime -2 | head -1) ]]; 
 t_perms()   { [[ $(stat -c %a "$WG_DIR/server.key") == 600 && $(stat -c %a "$ENV_FILE") == 600 ]]; }
 t_canary()  { dig +time=3 +tries=1 @127.0.0.1 use-application-dns.net A | has 'status: NXDOMAIN'; }
 t_ips()     { systemctl is-active --quiet secbox-ips && nft list chain inet secbox ips_inline | has queue; }
-t_doh()     { nft list chain inet secbox forward | has '@doh4'; }
+t_doh()     { # the rule exists AND a real browser DoH address is in the set AND its name is refused
+  nft list chain inet secbox forward | has '@doh4' || return 1
+  # cloudflare-dns.com's own address (what Chrome/Firefox use; NOT on the fixed list)
+  local ip; ip=$(grep -vm1 : "$DOH_DIR/hosts/cloudflare-dns.com" 2>/dev/null); [[ -n $ip ]] || return 1
+  nft get element inet secbox doh4 "{ $ip }" >/dev/null 2>&1 || return 1
+  dig +time=3 +tries=1 @127.0.0.1 cloudflare-dns.com A | has 'status: NXDOMAIN'
+}
+t_vuln()    { [[ -x $VULN && -n $(find "$VULN_DIR/history" -name '*.json' -mtime -8 2>/dev/null | head -1) ]]; }
+t_vfeeds()  { [[ -n $(find "$VULN_DIR/feeds/cve.oval.xml.bz2" -mtime -3 2>/dev/null) && -n $(find "$VULN_DIR/feeds/kev.json" -mtime -3 2>/dev/null) ]]; }
+t_sshaudit(){ command -v ssh-audit >/dev/null; }
+t_autofix() { [[ ${VULN_AUTOFIX:-off} != safe || ! -f $VULN_AUTOFIX_PAUSED ]]; }   # paused = a fix failed QA
+t_dohips()  { # every DoH name is also blocked by server name in the live IPS rules (catches unlisted addresses)
+  local want got; want=$(( $(doh_zones | grep -c .) * 2 ))
+  got=$(grep -c '^drop .*msg:"SecBox DoH bypass' /var/lib/suricata/rules/suricata.rules 2>/dev/null || true)
+  (( got == want )) && grep -q 'dns.avastdns.com' /var/lib/suricata/rules/suricata.rules
+}
+t_email()   { [[ $(cut -d' ' -f1 "$STATE_DIR/email-last" 2>/dev/null) != failed ]]; }
+t_dohfresh() { [[ -n $(find "$DOH_DIR/last-refresh" -mtime -3 2>/dev/null) ]]; }
 t_quar()    { nft list set inet secbox quarantine4 >/dev/null; }
 t_dnslog()  { journalctl -q -u unbound --since -2h -o cat | has 'info: 1'; }
 t_flowg()   { systemctl is-active --quiet secbox-flowguard.timer; }
@@ -1694,7 +2089,21 @@ t_wdog()    { [[ -z $(watchdog_timers) ]]; }
 t_timers()  { systemctl is-active --quiet secbox-health.timer && systemctl is-active --quiet secbox-daily.timer \
               && systemctl is-active --quiet secbox-weekly.timer; }
 
+st_fails() { grep -E '^ *\[FAIL\]' "$STATE_DIR/selftest-last.txt" 2>/dev/null || true; }   # check lines only
+st_new_fails() { # pre-failures -> runs the self-test; prints checks that newly FAIL. A check that
+  # newly fails is re-tested once, so a one-off blip (e.g. a log file sealed mid-check)
+  # is not mistaken for damage and does not roll back a good change.
+  local pre=$1 new
+  cmd_selftest --quiet || true
+  new=$(comm -13 <(sort <<<"$pre") <(st_fails | sort) | sed '/^$/d')
+  if [[ -n $new ]]; then
+    sleep 5; cmd_selftest --quiet || true
+    new=$(comm -12 <(sort <<<"$new") <(st_fails | sort) | sed '/^$/d')
+  fi
+  printf '%s' "$new"
+}
 cmd_selftest() {
+  opts_only "--quiet" "$@"
   need_root selftest; load_env
   install -d -m 700 "$STATE_DIR"
   ST_FAIL=0
@@ -1718,11 +2127,19 @@ cmd_selftest() {
     st_check "privacy blocklist size matches level ($PRIVACY_LEVEL)" t_listsz
     st_check "browser/iCloud DNS bypass disabled (canary domains)" t_canary
     echo "Data-leak protection"
-    [[ $DOH_BLOCK == yes ]] && st_check "encrypted-DNS (DoH/DoT) bypass blocked" t_doh
+    [[ $DOH_BLOCK == yes ]] && st_check "encrypted-DNS (DoH/DoT) bypass blocked (names refused, provider addresses in firewall)" t_doh
+    [[ $DOH_BLOCK == yes ]] && st_check "encrypted-DNS provider addresses refreshed in last 3 days" t_dohfresh
+    [[ $DOH_BLOCK == yes && $IPS_MODE == ips ]] && st_check "encrypted-DNS blocked by server name too (IPS rules, incl. antivirus DoH)" t_dohips
     st_check "device quarantine ready" t_quar
     st_check "hourly upload monitor scheduled" t_flowg
     [[ $DNS_LOGGING == yes ]] && st_check "per-device DNS activity being recorded" t_dnslog
     [[ $IPS_MODE != off ]] && st_check "intrusion prevention inspecting traffic ($IPS_MODE)" t_ips
+    echo "Vulnerability scanning"
+    st_check "vulnerability scan ran in the last 8 days (weekly)" t_vuln
+    st_check "vulnerability data (Ubuntu OVAL, CISA KEV) under 3 days old" t_vfeeds
+    st_check "ssh-audit installed (SSH encryption check)" t_sshaudit
+    st_check "vulnerability auto-fix not paused by a failed fix" t_autofix
+    email_ready && st_check "email reports delivering (last send accepted by Resend)" t_email
     echo "Access & integrity"
     st_check "SSH: keys only, no root login, config valid" t_ssh
     st_check "fail2ban guarding SSH" t_f2b
@@ -1756,13 +2173,447 @@ cmd_selftest() {
   grep -q 'ALL CHECKS PASSED' <<<"$out"
 }
 
+# ----------------------------------------------------------------------------- vulnerability scan
+# secbox-vulnscan (Python, read-only) scans THIS server and renders reports. Fixes are done
+# here, only from the fixed allowlist below (fx_*): the scanner's findings only SELECT a
+# fix; every target is re-derived by 'secbox-vulnscan plan' from a fresh check and then
+# re-validated here. Nothing from feeds or scan data is ever run as a command.
+VULN="${SECBOX_VULNSCAN:-/usr/local/sbin/secbox-vulnscan}"
+VULN_DIR="$STATE_DIR/vulnscan"
+VULN_FIX_DIR="$VULN_DIR/fixes"
+VULN_AUTOFIX_PAUSED="$VULN_DIR/autofix-paused"     # set when an automatic fix failed QA
+VULN_TEST_BREAK="$VULN_DIR/test-break-after-fix"    # created only by tests/: forces "QA failed"
+RESEND_KEY="$ETC_DIR/resend.key"
+APPROVED_KEYS="$ETC_DIR/approved-keys.txt"
+VULN_SAFE_SUID=" /usr/bin/chfn /usr/bin/chsh /usr/bin/newgrp /usr/bin/gpasswd /usr/bin/expiry "
+VULN_NEVER_RESTART=" dbus.service dbus-broker.service systemd-logind.service systemd-journald.service user@0.service "
+RE_FID='^[A-Za-z0-9@._:/+-]{1,200}$'
+
+# ---- email (Resend). The key is read from a root-only file and passed to curl through a
+# file descriptor, so it never appears in the process list, logs or backups' plain text.
+email_ready() { [[ -s $RESEND_KEY && -n ${RESEND_TO:-} ]]; }
+email_report() { # subject text [html-file] [attachment...]
+  email_ready || return 0
+  local subj=$1 text=$2 html=${3:-} f tmp code
+  shift $(( $# < 3 ? $# : 3 ))
+  case ${RESEND_API:=https://api.resend.com/emails} in
+    https://api.resend.com/emails|http://127.0.0.1:[0-9]*/*) ;;
+    *) logger -t secbox "email: refused RESEND_API address" || true; return 1 ;;
+  esac
+  tmp=$(mktemp -d); printf '%s' "$text" >"$tmp/text"
+  [[ -n $html && -s $html ]] && cp "$html" "$tmp/html" || : >"$tmp/html"
+  local i=0
+  echo '[]' >"$tmp/atts"
+  for f in "$@"; do   # attachments go through files: they can exceed the command-line size limit
+    [[ -s $f ]] || continue
+    base64 -w0 "$f" >"$tmp/a$i"
+    jq --arg n "$(basename "$f")" --rawfile c "$tmp/a$i" '. + [{filename: $n, content: $c}]' "$tmp/atts" >"$tmp/atts.n" && mv "$tmp/atts.n" "$tmp/atts"
+    i=$((i+1))
+  done
+  jq -n --arg from "${RESEND_FROM:-onboarding@resend.dev}" --arg to "$RESEND_TO" --arg s "$subj" \
+     --rawfile t "$tmp/text" --rawfile h "$tmp/html" --slurpfile a "$tmp/atts" \
+     '{from: ("SecBox <" + $from + ">"), to: ($to | split(",")), subject: $s, text: $t}
+      + (if $h != "" then {html: $h} else {} end) + (if ($a[0]|length) > 0 then {attachments: $a[0]} else {} end)' >"$tmp/body"
+  code=$(curl -sS --max-time 60 -o "$tmp/resp" -w '%{http_code}' \
+           -H @<(printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$(tr -d '\r\n' <"$RESEND_KEY")") \
+           --data-binary @"$tmp/body" "$RESEND_API" 2>"$tmp/err") || code=000
+  local was; was=$(cut -d' ' -f1 "$STATE_DIR/email-last" 2>/dev/null || true)
+  if [[ $code == 2?? ]]; then
+    logger -t secbox "email sent: $subj (id $(jq -r '.id // "?"' "$tmp/resp" 2>/dev/null | tr -cd 'A-Za-z0-9-'))" || true
+    echo "ok $(date -u '+%F %H:%M UTC')" >"$STATE_DIR/email-last"
+    [[ $was == failed ]] && notify "SecBox $(host): email reports working again" default "email" "Resend accepted: $subj"
+    rm -rf "$tmp"; return 0
+  fi
+  local why; why=$(jq -r '.message // empty' "$tmp/resp" 2>/dev/null | tr -cd '[:print:]' | head -c 200)
+  logger -t secbox "email FAILED ($code): $subj: $why" || true
+  echo "failed $(date -u '+%F %H:%M UTC') (HTTP $code) $why" >"$STATE_DIR/email-last"
+  # tell the admin once (by phone) when email starts failing, not on every report
+  [[ $was == failed ]] || notify "SecBox $(host): email reports FAILING" high "warning,email" \
+    "Resend refused or could not be reached (HTTP $code${why:+: $why}). Reports are still in the phone alerts and on the server. Check: sudo secbox email status; sudo secbox email test"
+  rm -rf "$tmp"; return 1
+}
+cmd_email() {
+  need_root email; load_env
+  case ${1:-status} in
+    status) echo "Email reports: $(email_ready && echo "on -> $RESEND_TO (from ${RESEND_FROM:-onboarding@resend.dev}); last: $(cat "$STATE_DIR/email-last" 2>/dev/null || echo 'none yet')" || echo "off (needs: sudo secbox email key, and: sudo secbox set RESEND_TO you@example.com)")" ;;
+    key)   # read the API key from stdin, never from the command line (it would land in shell history)
+      local k; read -rsp "Paste the Resend API key (input hidden): " k; echo
+      [[ $k =~ ^re_[A-Za-z0-9_]{20,100}$ ]] || die "that does not look like a Resend API key (re_...)"
+      ( umask 077; printf '%s\n' "$k" >"$RESEND_KEY.tmp" ); chmod 600 "$RESEND_KEY.tmp"; mv "$RESEND_KEY.tmp" "$RESEND_KEY"
+      info "Resend key saved to $RESEND_KEY (root only). Test it: sudo secbox email test" ;;
+    test) email_ready || die "email is not set up"; email_report "SecBox $(host): test email" "This is a test from SecBox on $(host). Email reports are working." \
+            && info "Test email sent to $RESEND_TO" || die "sending failed — see: journalctl -t secbox -n 5" ;;
+    *) die "usage: secbox email status|key|test" ;;
+  esac
+}
+
+# ---- fix actions (the allowlist). Each: describe | apply <fixdir> | undo <record...>
+fx_mode() { stat -c '%a' -- "$1"; }
+fx_valid_path() { # absolute, no '..', exists, not a symlink, resolves to itself
+  [[ $1 == /* && $1 != *..* && $1 =~ ^/[A-Za-z0-9._/@+:-]+$ && -e $1 && ! -L $1 ]] || return 1
+  [[ $(realpath -e -- "$1") == "$1" ]]
+}
+# chmod fixes may only REMOVE permission bits (the one exception: putting the sticky bit
+# back on the shared temp folders) and may only chown to root or a home folder's owner.
+fx_check_chmod() { # path newmode owner
+  local p=$1 new=$2 own=$3 cur
+  fx_valid_path "$p" || { echo "refused: bad path"; return 1; }
+  [[ $new =~ ^[0-7]{3,4}$ ]] || { echo "refused: bad mode"; return 1; }
+  cur=$(fx_mode "$p")
+  if (( (8#$new & ~8#$cur) != 0 )); then
+    [[ " /tmp /var/tmp /dev/shm " == *" $p "* && $(( 8#$new & ~8#$cur )) == $((8#1000)) ]] || { echo "refused: would ADD permissions"; return 1; }
+  fi
+  if [[ -n $own ]]; then
+    [[ $own == root || ( $p =~ ^/home/([a-z_][a-z0-9_-]*)/ && $own == "${BASH_REMATCH[1]}" ) ]] || { echo "refused: bad owner"; return 1; }
+  fi
+}
+fx_describe() { # action target arg -> one line, or "refused: ..." (rc 1)
+  local a=$1 t=$2 arg=$3 cur want
+  case $a in
+    sysctl)
+      [[ $t =~ ^[a-z0-9_]+(\.[A-Za-z0-9_-]+)+$ ]] || { echo "refused: bad key"; return 1; }
+      want=$(awk -F= -v k="$t" '{g=$1; gsub(/[ \t]/,"",g)} g==k {v=$2; sub(/^[ \t]+/,"",v); sub(/[ \t]+$/,"",v); print v}' /etc/sysctl.d/99-secbox.conf | tail -1)
+      [[ -n $want ]] || { echo "refused: not a SecBox setting"; return 1; }
+      cur=$(sysctl -n "$t" 2>/dev/null) || { echo "refused: unknown setting"; return 1; }
+      echo "kernel setting $t: $cur -> $want" ;;
+    chmod)
+      local new=${arg%%:*} own=${arg#*:}; [[ $arg == *:* ]] || own=""
+      fx_check_chmod "$t" "$new" "$own" || return 1
+      echo "permissions of $t: $(fx_mode "$t") $(stat -c %U -- "$t") -> $new${own:+ $own}" ;;
+    suid)
+      fx_valid_path "$t" && [[ -f $t ]] || { echo "refused: bad path"; return 1; }
+      (( 8#$(fx_mode "$t") & 8#6000 )) || { echo "refused: not SUID/SGID"; return 1; }
+      if dpkg-query -S "$t" >/dev/null 2>&1 && [[ $VULN_SAFE_SUID != *" $t "* ]]; then echo "refused: package program not on the known-safe list"; return 1; fi
+      echo "remove SUID/SGID from $t: $(fx_mode "$t") -> $(printf '%o' $(( 8#$(fx_mode "$t") & ~8#6000 )))" ;;
+    restart)
+      [[ $t =~ ^[A-Za-z0-9@._-]{1,120}\.service$ && $VULN_NEVER_RESTART != *" $t "* ]] || { echo "refused: service not allowed"; return 1; }
+      needrestart -b -r l 2>/dev/null | has -x "NEEDRESTART-SVC: $t" || { echo "refused: no longer needs a restart"; return 1; }
+      echo "restart service $t (it is running outdated code)" ;;
+    security-updates)
+      local n; n=$(apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null | grep -c '^Inst .*-security' || true)
+      (( n > 0 )) || { echo "refused: no security updates waiting (already installed?)"; return 1; }
+      echo "install $n security update(s): $(apt-get -s upgrade 2>/dev/null | awk '/^Inst .*-security/{print $2}' | head -15 | paste -sd' ')" ;;
+    *) echo "refused: unknown action"; return 1 ;;
+  esac
+}
+fx_apply() { # action target arg fixdir   (records how to undo it in fixdir/undo)
+  local a=$1 t=$2 arg=$3 d=$4 want
+  case $a in
+    sysctl)
+      want=$(fx_describe sysctl "$t" "" | sed 's/.* -> //')
+      printf 'sysctl\t%s\t%s\n' "$t" "$(sysctl -n "$t")" >>"$d/undo"
+      sysctl -q -w "$t=$want" ;;
+    chmod)
+      local new=${arg%%:*} own=${arg#*:}; [[ $arg == *:* ]] || own=""
+      printf 'chmod\t%s\t%s:%s\n' "$t" "$(fx_mode "$t")" "$(stat -c %U -- "$t")" >>"$d/undo"
+      chmod "$new" -- "$t"; [[ -n $own ]] && chown "$own" -- "$t"; return 0 ;;
+    suid)
+      printf 'chmod\t%s\t%s:\n' "$t" "$(fx_mode "$t")" >>"$d/undo"
+      chmod "$(printf '%o' $(( 8#$(fx_mode "$t") & ~8#6000 )))" -- "$t" ;;
+    restart)
+      printf 'restart\t%s\t-\n' "$t" >>"$d/undo"
+      systemctl restart "$t" ;;
+    security-updates)
+      # remember the versions we replace; apt keeps the old .deb files in its cache
+      apt-get -s upgrade 2>/dev/null | awk '/^Inst .*-security/{gsub(/[\[\]]/,"",$3); print "pkg\t" $2 "\t" $3}' >>"$d/undo"
+      DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l unattended-upgrade -v >"$d/unattended.log" 2>&1 ;;
+  esac
+}
+fx_undo() { # fixdir : replays the undo records in reverse; validated again, nothing executed from them
+  local d=$1 a t old own new failed=0
+  [[ -f $d/undo ]] || return 0
+  while IFS=$'\t' read -r a t old; do
+    case $a in
+      sysctl) [[ $t =~ ^[a-z0-9_]+(\.[A-Za-z0-9_-]+)+$ && $old =~ ^[A-Za-z0-9\ \	_.:-]{0,200}$ ]] && sysctl -q -w "$t=$old" || failed=1 ;;
+      chmod)  new=${old%%:*}; own=${old#*:}
+              if fx_valid_path "$t" && [[ $new =~ ^[0-7]{3,4}$ && ( -z $own || $own =~ ^[a-z_][a-z0-9_-]*$ ) ]]; then
+                chmod "$new" -- "$t" || failed=1
+                [[ -z $own ]] || chown "$own" -- "$t" || failed=1
+              else failed=1; fi ;;
+      restart) : ;;   # a restart cannot be undone; nothing to restore
+      pkg)    if [[ $t =~ ^[a-z0-9][a-z0-9+.-]+$ && $old =~ ^[A-Za-z0-9.+~:-]+$ ]]; then
+                local deb; deb=$(ls /var/cache/apt/archives/"${t}_${old//:/%3a}"_*.deb 2>/dev/null | head -1)
+                if [[ -n $deb ]]; then dpkg -i "$deb" >/dev/null 2>&1 || failed=1
+                else echo "  cannot roll back $t to $old (old package no longer cached) — use your Vultr snapshot"; failed=1; fi
+              fi ;;
+    esac
+  done < <(tac "$d/undo")
+  return $failed
+}
+vuln_log() { # message  -> audit log + sealed journal
+  local m; m=$(LC_ALL=C tr -cd '[:print:]' <<<"$1" | cut -c1-800)   # auditctl -m silently drops non-ASCII
+  auditctl -m "secbox-vulnscan: $m" >/dev/null 2>&1 || true
+  logger -t secbox "vulnscan: $m" || true
+}
+
+# ---- QA flow for one batch of fixes (same steps as 'secbox update')
+# items: lines "id<TAB>action<TAB>target<TAB>arg<TAB>description"
+vuln_qa() { # risky(yes|no) items
+  local risky=$1 items=$2 d id a t arg desc pre post new tamper_before applied="" rc=0
+  d="$VULN_FIX_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"; install -d -m 700 "$d"
+  printf '%s\n' "$items" >"$d/items"
+  tamper_before=$(TAMPER_READONLY=1 tamper_check; peer_check)
+  info "QA 1/5  Safety backup"
+  cmd_backup --quiet || { rm -rf "$d"; echo "  backup failed — nothing changed"; return 1; }
+  info "QA 2/5  Self-test BEFORE"
+  cmd_selftest --quiet || true
+  pre=$(st_fails)
+  info "QA 3/5  Applying"
+  while IFS=$'\t' read -r id a t arg desc; do
+    [[ -n $id ]] || continue
+    [[ $t == - ]] && t=""; [[ $arg == - ]] && arg=""
+    if fx_apply "$a" "$t" "$arg" "$d"; then echo "  done: $desc"; applied+="$id "
+    else echo "  FAILED: $desc"; rc=1; fi
+  done <<<"$items"
+  info "QA 4/5  Self-test AFTER"
+  new=$(st_new_fails "$pre")
+  if [[ -f $VULN_TEST_BREAK && ! -L $VULN_TEST_BREAK && $(stat -c '%u %a' "$VULN_TEST_BREAK") == "0 600" ]]; then
+    new+=$'\n'"  [FAIL] (test) forced failure after fix"
+  fi
+  local summary; summary=$(cut -f5 <<<"$items" | sed 's/^/  - /')
+  if [[ -n ${new//[$'\n ']/} || $rc != 0 ]]; then
+    info "QA 5/5  FAILED — rolling back"
+    fx_undo "$d" && echo "  rolled back" || echo "  ROLLBACK INCOMPLETE — see above; restore: sudo secbox restore (backup from step 1)"
+    vuln_log "fix FAILED and rolled back ($(basename "$d")): ${applied:-nothing applied}; broke: $(tr '\n' ';' <<<"$new")"
+    notify "SecBox $(host): vulnscan fix FAILED (rolled back)" high "x" "Rolled back:"$'\n'"$summary"$'\n'"Broken checks:"$'\n'"$new"
+    email_report "SecBox $(host): vulnscan fix FAILED (rolled back)" "Fixes rolled back:"$'\n'"$summary"$'\n\n'"Checks that broke:"$'\n'"$new" || true
+    echo "$new"
+    return 1
+  fi
+  info "QA 5/5  PASSED — every check that passed before still passes"
+  vuln_log "fix applied ($(basename "$d")): $applied"
+  if [[ -z $tamper_before ]]; then seal_create; echo "  tamper seal updated"
+  else echo "  NOT re-sealing: the tamper check already reported changes before this fix. Review: sudo secbox tamper-check, then: sudo secbox seal"; fi
+  if [[ $risky == yes && -f $d/undo ]] && grep -qE '^(sysctl|chmod)'$'\t' "$d/undo"; then
+    systemd-run --quiet --unit="secbox-vulnscan-revert-$(basename "$d" | tr -c 'A-Za-z0-9\n' '-')" --on-active=10min "$SELF" vulnscan revert "$(basename "$d")"
+    cat <<EOF
+    SAFETY NET: this change undoes itself in 10 minutes unless you confirm.
+    1. Open a NEW terminal and log in:  ssh $ADMIN_USER@$SERVER_ENDPOINT
+    2. If that works, run:              sudo secbox vulnscan confirm $(basename "$d")
+EOF
+  fi
+  notify "SecBox $(host): vulnscan fixes applied" default "white_check_mark" "QA passed. Applied:"$'\n'"$summary"
+  email_report "SecBox $(host): vulnscan fixes applied" "QA passed (self-test before and after). Applied:"$'\n'"$summary" || true
+  return 0
+}
+
+vuln_confirm() {
+  local id=${1:-}
+  [[ -z $id || $id =~ ^[0-9TZ]+-[0-9]+-[0-9]+$ ]] || die "usage: secbox vulnscan confirm [fix-id]"
+  local u found=0
+  for u in $(systemctl list-units --plain --no-legend 'secbox-vulnscan-revert-*.timer' 2>/dev/null | awk '{print $1}'); do
+    [[ -z $id || $u == "secbox-vulnscan-revert-${id}.timer" ]] || continue
+    systemctl stop "$u" >/dev/null 2>&1 || true; found=1; echo "  confirmed: ${u%.timer}"
+  done
+  (( found )) && vuln_log "fix confirmed by admin ${id:-all}" || echo "  nothing waiting for confirmation"
+}
+vuln_revert() { # called by the safety-net timer
+  local id=${1:-}; [[ $id =~ ^[0-9TZ]+-[0-9]+-[0-9]+$ && -d $VULN_FIX_DIR/$id ]] || die "usage: secbox vulnscan revert <fix-id>"
+  fx_undo "$VULN_FIX_DIR/$id" || true
+  vuln_log "fix $id reverted by the 10-minute safety net (not confirmed)"
+  notify "SecBox $(host): vulnscan fix reverted" high "rewind" "Not confirmed within 10 minutes, so it was undone: $(cut -f5 "$VULN_FIX_DIR/$id/items" | paste -sd';')"
+}
+
+vuln_fix() {
+  local mode="" sel="" dry=0 yes=0 sevmin=""
+  while (( $# )); do
+    case $1 in
+      --dry-run) dry=1 ;;
+      --yes)     yes=1 ;;
+      --all-safe) [[ -z $mode ]] || die "choose one: <id> | --severity S | --all-safe"; mode=safe ;;
+      --severity) [[ -z $mode ]] || die "choose one: <id> | --severity S | --all-safe"; mode=sev; sevmin=${2:-}; shift
+                  [[ ${sevmin,,} =~ ^(critical|high|medium|low)$ ]] || die "severity must be critical, high, medium or low" ;;
+      -*) die "unknown option $1" ;;
+      *) [[ -z $mode ]] || die "choose one: <id> | --severity S | --all-safe"; mode=id; sel=$1
+         [[ $sel =~ $RE_FID && $sel != *..* ]] || die "invalid finding id" ;;
+    esac
+    shift
+  done
+  [[ -n $mode ]] || die "usage: secbox vulnscan fix <id> | --severity critical|high|medium|low | --all-safe  [--dry-run]"
+  local list; list=$("$VULN" list) || die "no scan yet: sudo secbox vulnscan run"
+  local rank; declare -A RANK=([Critical]=0 [High]=1 [Medium]=2 [Low]=3); rank=${sevmin^}
+  local ids=() id sev kind title
+  while IFS=$'\t' read -r id sev kind title; do
+    [[ -n $id ]] || continue
+    case $mode in
+      id)   [[ $id == "$sel" ]] || continue
+            [[ $kind != manual ]] || die "'$id' has no automatic fix — follow the steps in: sudo secbox vulnscan report" ;;
+      safe) [[ $kind == safe ]] || continue ;;
+      sev)  [[ $kind != manual ]] && (( ${RANK[$sev]} <= ${RANK[$rank]} )) || continue ;;
+    esac
+    ids+=("$id")
+  done <<<"$list"
+  (( ${#ids[@]} )) || { [[ $mode == id ]] && die "no finding '$sel' in the last scan"; echo "Nothing to fix automatically."; return 0; }
+
+  # fresh plan per finding; dedupe identical actions (many CVEs = one 'install updates')
+  local safe_items="" risky_items=() line a t s arg ttl desc seen=" "
+  for id in "${ids[@]}"; do
+    line=$("$VULN" plan "$id") || { echo "  skip $id: no longer present (fixed already?)"; continue; }
+    IFS=$'\t' read -r a t s ttl arg <<<"$line"
+    [[ $t == - ]] && t=""; [[ $arg == - ]] && arg=""
+    [[ " $seen " == *" $a|$t "* ]] && continue; seen+="$a|$t "
+    desc=$(fx_describe "$a" "$t" "$arg") || { echo "  skip $id: $desc"; continue; }
+    if [[ $s == yes ]]; then safe_items+="$id"$'\t'"$a"$'\t'"${t:--}"$'\t'"${arg:--}"$'\t'"$desc"$'\n'
+    else risky_items+=("$id"$'\t'"$a"$'\t'"${t:--}"$'\t'"${arg:--}"$'\t'"$desc"); fi
+  done
+  [[ $mode == safe ]] && risky_items=()
+  if [[ -z $safe_items && ${#risky_items[@]} -eq 0 ]]; then echo "Nothing to fix automatically."; return 0; fi
+
+  echo "Planned changes:"
+  [[ -n $safe_items ]] && cut -f5 <<<"${safe_items%$'\n'}" | sed 's/^/  [safe]  /'
+  local r; for r in "${risky_items[@]}"; do echo "  [RISKY] $(cut -f5 <<<"$r")   (confirmed on its own)"; done
+  if (( dry )); then echo; echo "DRY RUN: nothing was changed."; return 0; fi
+
+  local ans rc=0
+  if [[ -n $safe_items ]]; then
+    if [[ $mode == sev ]]; then   # --severity: confirm each one
+      local keep=""
+      while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        if (( yes )); then keep+="$line"$'\n'; continue; fi
+        read -rp "  Apply: $(cut -f5 <<<"$line")? [y/N] " ans </dev/tty || ans=n
+        [[ $ans == [yY]* ]] && keep+="$line"$'\n'
+      done <<<"$safe_items"
+      safe_items=$keep
+    elif (( ! yes )); then
+      read -rp "Apply the safe change(s) above? [y/N] " ans </dev/tty || ans=n
+      [[ $ans == [yY]* ]] || safe_items=""
+    fi
+    [[ -n $safe_items ]] && { vuln_qa no "${safe_items%$'\n'}" || rc=1; }
+  fi
+  for r in "${risky_items[@]}"; do   # never in bulk, never with --yes
+    echo
+    echo "RISKY change (could affect your access or need a reboot): $(cut -f5 <<<"$r")"
+    read -rp "  Type 'yes' to apply this one: " ans </dev/tty || ans=no
+    [[ $ans == yes ]] || { echo "  skipped"; continue; }
+    vuln_qa yes "$r" || rc=1
+  done
+  return $rc
+}
+
+vuln_keys() {
+  case ${1:-list} in
+    list) "$VULN" keys ;;
+    approve)
+      local fp=${2:-} from=""
+      [[ $fp =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || die "usage: secbox vulnscan keys approve SHA256:<fingerprint> [--from 127.0.0.1,::1]"
+      if [[ ${3:-} == --from ]]; then from=${4:-}; [[ $from =~ ^[0-9A-Fa-f.:,/*]{1,200}$ ]] || die "invalid --from address list"; fi
+      "$VULN" keys | has -F "$fp" || die "no such key in any authorized_keys file"
+      touch "$APPROVED_KEYS"; chmod 644 "$APPROVED_KEYS"
+      grep -v "^$fp\b" "$APPROVED_KEYS" >"$APPROVED_KEYS.tmp" || true
+      echo "$fp${from:+ from=$from}  # approved $(date -u +%F)" >>"$APPROVED_KEYS.tmp"; mv "$APPROVED_KEYS.tmp" "$APPROVED_KEYS"; chmod 644 "$APPROVED_KEYS"
+      vuln_log "SSH key approved: $fp${from:+ (from=$from)}"; info "Approved $fp" ;;
+    remove)
+      local fp=${2:-}; [[ $fp =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || die "usage: secbox vulnscan keys remove SHA256:<fingerprint>"
+      grep -v "^$fp\b" "$APPROVED_KEYS" >"$APPROVED_KEYS.tmp" || true; mv "$APPROVED_KEYS.tmp" "$APPROVED_KEYS"; chmod 644 "$APPROVED_KEYS"
+      vuln_log "SSH key approval removed: $fp"; info "Removed $fp from the approved list (the key itself was not touched)" ;;
+    *) die "usage: secbox vulnscan keys [list|approve SHA256:... [--from LIST]|remove SHA256:...]" ;;
+  esac
+}
+
+vuln_export() { # -> prints the two file paths
+  local base="/home/$ADMIN_USER/secbox-vulnscan-$(date -u +%Y%m%d-%H%M)"
+  "$VULN" report --html --out "$base.html" && "$VULN" report --text --out "$base.txt" || return 1
+  chown "$ADMIN_USER:$ADMIN_USER" "$base.html" "$base.txt"; chmod 600 "$base.html" "$base.txt"
+  echo "$base.html"; echo "$base.txt"
+}
+
+vuln_autofix_state() {
+  if [[ ${VULN_AUTOFIX:-off} != safe ]]; then echo "off (turn on: sudo secbox vulnscan autofix on)"
+  elif [[ -f $VULN_AUTOFIX_PAUSED ]]; then echo "PAUSED: $(head -1 "$VULN_AUTOFIX_PAUSED") — resume: sudo secbox vulnscan autofix on"
+  else echo "on: safe fixes after each weekly scan (risky ones still wait for you)"; fi
+}
+
+vuln_autofix() { # unattended: SAFE fixes only, full QA; a failure pauses auto-fixing
+  [[ ${VULN_AUTOFIX:-off} == safe ]] || return 0
+  if [[ -f $VULN_AUTOFIX_PAUSED ]]; then vuln_log "automatic fixing skipped: paused"; return 0; fi
+  local out rc=0
+  # --all-safe never includes risky fixes (access, firewall, accounts, network, reboot);
+  # --yes only answers the one bulk question, which risky fixes never use
+  out=$(vuln_fix --all-safe --yes </dev/null 2>&1) || rc=$?
+  has -x 'Nothing to fix automatically.' <<<"$out" && return 0
+  if (( rc )); then
+    echo "$(date -u '+%F %H:%M UTC'): an automatic fix failed its checks and was rolled back" >"$VULN_AUTOFIX_PAUSED"
+    chmod 600 "$VULN_AUTOFIX_PAUSED"
+    vuln_log "automatic fixing PAUSED after a failed fix"
+    notify "SecBox $(host): vulnerability auto-fix paused" high "pause_button" \
+      "An automatic fix broke a check and was rolled back, so auto-fix is paused until you look."$'\n'"See: sudo secbox vulnscan report; resume: sudo secbox vulnscan autofix on"
+  fi
+  "$VULN" scan >/dev/null 2>&1 || true   # report shows the result of the fixes
+  return $rc
+}
+
+cmd_vulnscan() {
+  need_root vulnscan; load_env
+  [[ -x $VULN ]] || die "secbox-vulnscan is not installed"
+  install -d -m 700 "$VULN_DIR" "$VULN_FIX_DIR"
+  local sub=${1:-run}; (( $# )) && shift
+  case $sub in
+    run)
+      local refresh="" notify_new=0 quiet=0
+      while (( $# )); do case $1 in --refresh) refresh=--force;; --notify) notify_new=1;; --quiet) quiet=1;; *) die "usage: secbox vulnscan run [--refresh] [--notify] [--quiet]";; esac; shift; done
+      (( quiet )) || info "Updating vulnerability data (Ubuntu OVAL, CISA KEV; at most once a day)..."
+      "$VULN" feeds $refresh || warn "some vulnerability data could not be downloaded; using the last copy"
+      (( quiet )) || info "Scanning this server (read-only)..."
+      "$VULN" scan >/dev/null || die "scan failed"
+      if (( notify_new )); then
+        local new files open nnew sum fixed_line=""
+        new=$("$VULN" report --new); nnew=$(grep -c . <<<"$new" || true)
+        if [[ ${VULN_AUTOFIX:-off} == safe ]]; then
+          ( with_lock; vuln_autofix ) || true
+          open=$("$VULN" list | cut -f1)   # don't alert about what auto-fix just repaired
+          fixed_line=$("$VULN" report --summary | sed -n 's/.*; [0-9]* new, \([1-9][0-9]*\) fixed).*/, \1 auto-fixed/p')
+          new=$(awk -F'\t' 'NR==FNR {o[$1]=1; next} ($2 in o)' <(printf '%s\n' "$open") <(printf '%s\n' "$new"))
+        fi
+        [[ -n $new ]] && notify "SecBox $(host): new vulnerabilities" high "rotating_light,mag" \
+          "$(cut -f1,3 <<<"$new" | head -10 | sed 's/\t/: /')"$'\n'"Details: sudo secbox vulnscan report"
+        sum=$("$VULN" report --summary | sed 's/ (scan.*//')
+        files=$(vuln_export) && email_report "SecBox $(host): vulnerability scan — $sum ($nnew new Critical/High$fixed_line)" \
+          "$(cat "$(sed -n 2p <<<"$files")")" "$(head -1 <<<"$files")" $files || true
+      fi
+      (( quiet )) && return 0
+      echo; echo "Result: $("$VULN" report --summary)"
+      "$VULN" list | awk -F'\t' '{printf "  %-8s %-6s %s\n", $2, ($3=="manual"?"":$3), $4}' | head -40
+      echo; echo "Full report: sudo secbox vulnscan report    Fix: sudo secbox vulnscan fix <id> | --all-safe  (--dry-run to preview)" ;;
+    report)
+      case ${1:-} in
+        "") "$VULN" report --text ;;
+        --export) local files; files=$(vuln_export) || die "export failed"
+                  echo "Report saved:"; sed 's/^/  /' <<<"$files"
+                  echo "Download (on your computer):  scp $ADMIN_USER@$SERVER_ENDPOINT:$(basename "$(head -1 <<<"$files")") ."
+                  email_report "SecBox $(host): vulnerability scan report — $("$VULN" report --summary)" "$(cat "$(sed -n 2p <<<"$files")")" "$(head -1 <<<"$files")" $files \
+                    && email_ready && echo "Emailed to $RESEND_TO" || true ;;
+        *) die "usage: secbox vulnscan report [--export]" ;;
+      esac ;;
+    fix)     with_lock; vuln_fix "$@" ;;
+    confirm) vuln_confirm "$@" ;;
+    revert)  with_lock; vuln_revert "$@" ;;
+    history) (( $# == 0 )) || die "usage: secbox vulnscan history"; "$VULN" history ;;
+    list)    (( $# == 0 )) || die "usage: secbox vulnscan list"; "$VULN" list ;;
+    keys)    vuln_keys "$@" ;;
+    autofix)
+      case ${1:-status} in
+        on)  (( $# == 1 )) || die "usage: secbox vulnscan autofix on|off|status"; cmd_set VULN_AUTOFIX safe >/dev/null
+             echo "Vulnerability auto-fix is ON: after each weekly scan (and when a security update is near its deadline),"
+             echo "SAFE fixes are applied with the full QA flow (backup, self-test before/after, rollback on failure)."
+             echo "Risky fixes (SSH, firewall, accounts, network, reboot) are never automatic: they wait for: sudo secbox vulnscan fix <id>"
+             echo "Right now:"; vuln_fix --all-safe --dry-run 2>&1 | sed 's/^/  /' ;;
+        off) (( $# == 1 )) || die "usage: secbox vulnscan autofix on|off|status"; cmd_set VULN_AUTOFIX off >/dev/null; echo "Vulnerability auto-fix is OFF." ;;
+        status) (( $# <= 1 )) || die "usage: secbox vulnscan autofix on|off|status"; echo "Auto-fix: $(vuln_autofix_state)" ;;
+        *) die "usage: secbox vulnscan autofix on|off|status" ;;
+      esac ;;
+    *) die "usage: secbox vulnscan run|report [--export]|fix ...|confirm|history|list|keys|autofix" ;;
+  esac
+}
+
 # ----------------------------------------------------------------------------- QA: updates
 cmd_update() {
+  opts_only "--yes" "$@"
   need_root update; load_env
   local pre post new n ans
   info "QA 1/5  Self-test BEFORE changes"
   cmd_selftest --quiet || true
-  pre=$(grep '\[FAIL\]' "$STATE_DIR/selftest-last.txt" || true)
+  pre=$(st_fails)
   [[ -n $pre ]] && { echo "  Already failing before update:"; echo "$pre"; }
 
   info "QA 2/5  Safety backup of configuration"
@@ -1786,9 +2637,7 @@ cmd_update() {
     -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
 
   info "QA 5/5  Self-test AFTER changes"
-  cmd_selftest --quiet || true
-  post=$(grep '\[FAIL\]' "$STATE_DIR/selftest-last.txt" || true)
-  new=$(comm -13 <(sort <<<"$pre") <(sort <<<"$post") | sed '/^$/d')
+  new=$(st_new_fails "$pre")
   echo
   if [[ -n $new ]]; then
     echo "QA FAILED — these checks broke during the update:"
@@ -1811,13 +2660,14 @@ cmd_backups() {
   shopt -s nullglob
   local files=("$BACKUP_DIR"/*.gpg)
   (( ${#files[@]} )) || { echo "no backups yet (run: sudo secbox backup)"; return 0; }
-  for f in $(ls -1t "${files[@]}"); do
+  while IFS= read -r f; do
     printf '%-60s %8s  %s\n' "$(basename "$f")" "$(du -h "$f" | cut -f1)" "$(date -r "$f" '+%F %H:%M')"
-  done
+  done < <(ls -1t "${files[@]}")
 }
 
 cmd_restore() {
   need_root restore; load_env
+  (( $# <= 2 )) && [[ ${2:-} =~ ^(|--yes)$ && ${1:-} != -* ]] || die "usage: secbox restore [backup-file] [--yes]"
   local f=${1:-} tmp
   if [[ -z $f ]]; then
     f=$(ls -1t "$BACKUP_DIR"/*.gpg 2>/dev/null | head -1)
@@ -1850,6 +2700,7 @@ cmd_restore() {
 
 # ----------------------------------------------------------------------------- security events
 cmd_events() {
+  opts_only "" "$@"
   need_root events; load_env
   echo "SECURITY EVENTS  —  $(date -u '+%F %T UTC')"
   echo
@@ -1897,6 +2748,9 @@ main() {
     ssh-vpn-only)     cmd_ssh_vpn_only "$@" ;;
     isolation)        cmd_isolation "$@" ;;
     blocklist-update) cmd_blocklist_update "$@" ;;
+    doh-refresh)      cmd_doh_refresh "$@" ;;
+    vulnscan)         cmd_vulnscan "$@" ;;
+    email)            cmd_email "$@" ;;
     allow)            cmd_allow "$@" ;;
     block)            cmd_block "$@" ;;
     health)           cmd_health "$@" ;;
@@ -1918,10 +2772,18 @@ main() {
     selftest|qa)      cmd_selftest "$@" ;;
     seal)             cmd_seal "$@" ;;
     e8|essential-eight) cmd_e8 "$@" ;;
-    e8-assess|assess) need_root e8-assess; exec /usr/local/sbin/secbox-e8 "$@" ;;
+    e8-assess|assess) need_root e8-assess
+                      if [[ "$*" == "report --export" ]]; then   # export, then email the files
+                        load_env; /usr/local/sbin/secbox-e8 report --export || exit $?
+                        f=$(ls -1t /home/"$ADMIN_USER"/essential-eight-report-*.html 2>/dev/null | head -1)
+                        [[ -n $f ]] && email_report "SecBox $(host): Essential Eight assessment report" "$(cat "${f%.html}.txt" 2>/dev/null)" "$f" "$f" "${f%.html}.txt" \
+                          && email_ready && echo "Emailed to $RESEND_TO"
+                        exit 0
+                      fi
+                      exec /usr/local/sbin/secbox-e8 "$@" ;;
     mfa)              cmd_mfa "$@" ;;
     backup-test)      cmd_backup_test "$@" ;;
-    tamper-check)     cmd_seal --check ;;
+    tamper-check)     cmd_seal --check "$@" ;;
     modlock)          cmd_modlock "$@" ;;
     update)           cmd_update "$@" ;;
     backups)          cmd_backups "$@" ;;

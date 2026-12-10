@@ -4,6 +4,9 @@ set -uo pipefail
 . /etc/secbox/secbox.env
 PASS=0; FAIL=0; FAILED=()
 A="ip netns exec sbx-testa"; B="ip netns exec sbx-testb"
+# Test devices get the next free addresses, so look them up (real devices may hold .2/.3).
+dev_ip() { grep -m1 '^Address' "/etc/secbox/clients/$1.conf" | grep -oE '[0-9]+(\.[0-9]+){3}'; }
+IPA=$(dev_ip testa); IPB=$(dev_ip testb)
 ok()   { PASS=$((PASS+1)); printf '  [PASS] %s\n' "$1"; }
 bad()  { FAIL=$((FAIL+1)); FAILED+=("$1"); printf '  [FAIL] %s   (%s)\n' "$1" "${2:-}"; }
 t()    { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name" "expected success"; fi; }
@@ -53,6 +56,8 @@ mal=$(curl -s --max-time 20 https://raw.githubusercontent.com/hagezi/dns-blockli
 [[ $(rcode "$A" use-application-dns.net) == NXDOMAIN ]] && ok "Firefox DoH canary disabled"               || bad "Firefox canary"
 [[ $(rcode "$A" mask.icloud.com) == NXDOMAIN ]]       && ok "iCloud Private Relay canary disabled"        || bad "iCloud canary"
 [[ $(rcode "$A" dns.google) == NXDOMAIN ]]            && ok "DoH provider hostname blocked (dns.google)"  || bad "DoH hostname blocked"
+[[ $(rcode "$A" cloudflare-dns.com) == NXDOMAIN ]]    && ok "DoH provider hostname blocked (cloudflare-dns.com)" || bad "DoH hostname blocked (cloudflare-dns.com)"
+[[ $(rcode "$A" mozilla.cloudflare-dns.com) == NXDOMAIN ]] && ok "Firefox's DoH hostname blocked (mozilla.cloudflare-dns.com)" || bad "Firefox DoH hostname blocked"
 
 echo "== 3. No DNS leaks / bypass"
 tn "plain DNS to 8.8.8.8 blocked"                      $A dig +time=2 +tries=1 @8.8.8.8 github.com
@@ -60,10 +65,33 @@ tn "plain DNS to 1.1.1.1 over TCP blocked"             $A dig +tcp +time=2 +trie
 tn "DNS-over-TLS (853) to 1.1.1.1 blocked"             $A timeout 4 bash -c 'echo > /dev/tcp/1.1.1.1/853'
 tn "DNS-over-HTTPS to https://1.1.1.1 blocked"         https_ok "$A" "https://1.1.1.1/dns-query?name=x.com"
 tn "DNS-over-HTTPS to https://8.8.8.8 blocked"         https_ok "$A" "https://8.8.8.8/resolve?name=x.com"
+# Browser secure-DNS as Chrome/Firefox/Windows really do it: the provider's real address,
+# reached without asking SecBox (--resolve), must be blocked; normal DNS must still work.
+cf=$(grep -v : /var/lib/secbox/doh/hosts/cloudflare-dns.com 2>/dev/null | head -1)
+dohq() { $1 curl -sS -o /dev/null --max-time 6 -H 'accept: application/dns-json' --resolve "cloudflare-dns.com:443:$2" "https://cloudflare-dns.com/dns-query?name=example.com&type=A"; }
+[[ -n $cf ]] && ok "cloudflare-dns.com address known to SecBox ($cf)" || bad "cloudflare-dns.com address learned" "run: secbox doh-refresh"
+tn "browser DoH to cloudflare-dns.com ($cf) blocked"   dohq "$A" "$cf"
+t  "device falls back to SecBox DNS"                   sh -c "$A dig +time=3 +tries=1 @${WG_NET4_PREFIX}.1 example.com A | grep -q 'status: NOERROR'"
+[[ $(rcode "$A" dns.avastdns.com) == NXDOMAIN ]] && ok "antivirus DoH name refused (Avast: dns.avastdns.com)" || bad "Avast DoH name refused"
+# Avast builds its DoH addresses into the app, so the IPS must block by server name whatever
+# the address. Send that name to an ordinary web server's address (example.com): blocked = no reply.
+EXIP=$(dig +short example.com A | grep -m1 -E '^[0-9.]+$')
+sni_rc() { $A curl -sk -o /dev/null --max-time 8 --resolve "$1:443:$EXIP" "https://$1/" >/dev/null 2>&1; echo $?; }
+if [[ -n $EXIP && $IPS_MODE == ips ]]; then
+  [[ $(sni_rc dns.avastdns.com) == 28 ]] && ok "DoH by server name blocked at an unlisted address (IPS drops dns.avastdns.com)" || bad "IPS server-name block" "connection was answered"
+  [[ $(sni_rc www.example.com) != 28 ]] && ok "control: ordinary server name to the same address works" || bad "control connection" "timed out"
+  # hidden lookups: 35 server names the device never asked SecBox for -> flowguard must say so
+  rm -f /var/lib/secbox/traffic/testa.bypass-hidden; since=$(date '+%F %T')
+  for i in $(seq 1 35); do $A curl -sk -o /dev/null --max-time 4 --resolve "sbx-hidden-$i.example.com:443:$EXIP" "https://sbx-hidden-$i.example.com/" >/dev/null 2>&1; done
+  sleep 3; secbox flowguard >/dev/null 2>&1
+  journalctl -t secbox --since "$since" -o cat | grep -q 'dns bypass: testa connected to [0-9]* server names .* looked up only' \
+    && ok "alert when a device resolves names privately (hidden lookups, e.g. antivirus secure DNS)" || bad "hidden-lookups alert"
+  rm -f /var/lib/secbox/traffic/testa.bypass-hidden
+fi
 
 echo "== 4. Isolation and cloud-internal protection"
-tn "testa cannot reach testb (device isolation)"       $A ping -c2 -W1 "${WG_NET4_PREFIX}.3"
-tn "testb cannot reach testa (device isolation)"       $B ping -c2 -W1 "${WG_NET4_PREFIX}.2"
+tn "testa cannot reach testb (device isolation)"       $A ping -c2 -W1 "$IPB"
+tn "testb cannot reach testa (device isolation)"       $B ping -c2 -W1 "$IPA"
 tn "Vultr metadata service unreachable from VPN"       $A curl -s --max-time 4 http://169.254.169.254/v1.json
 tn "private networks unreachable from VPN (10.0.0.1)"  $A timeout 4 bash -c 'echo > /dev/tcp/10.0.0.1/80'
 t  "admin SSH reachable over the VPN (10.66.66.1:22)"  $A timeout 5 bash -c 'exec 3<>/dev/tcp/10.66.66.1/22; head -c4 <&3 | grep -q SSH'
@@ -98,10 +126,10 @@ new=$(tail -n +"$((before+1))" /var/log/suricata/eve.json 2>/dev/null | jq -c 's
 [[ $new == *"[2100498,"* ]] && ok "IPS detected attack-response signature (sid 2100498)" || bad "IPS detected sid 2100498" "$new"
 [[ $new == *'[2014193,"blocked"]'* ]] && ok "IPS logged the trojan request as blocked (sid 2014193)" || bad "IPS block logged" "$new"
 t  "IPS alerts name the affected device (inbound alert -> testa)" sh -c "secbox ips alerts 1 | grep 'id check returned root' | tail -1 | grep -q '^testa |'"
-t  "IPS sees TLS server names from devices"            sh -c "tail -n 3000 /var/log/suricata/eve.json | grep '\"event_type\":\"tls\"' | grep -q '10.66.66.2'"
+t  "IPS sees TLS server names from devices"            sh -c "tail -n 20000 /var/log/suricata/eve.json | grep -a '\"event_type\":\"tls\"' | grep -qF '\"'$IPA'\"'"
 
 echo "== 8. Monitoring per device"
-t  "per-device DNS activity recorded (testa)"          sh -c "journalctl -q -u unbound --since -15min -o cat | grep -q '10.66.66.2'"
+t  "per-device DNS activity recorded (testa)"          sh -c "journalctl -q -u unbound --since -15min -o cat | grep -qF \"$IPA \""
 t  "traffic report runs and lists testa"               sh -c "secbox traffic 2>&1 | grep -q testa"
 t  "hourly upload/leak guard runs"                     secbox flowguard
 t  "device list shows handshake for testa"             sh -c "secbox list | grep testa | grep -vq never"
@@ -212,6 +240,10 @@ if [[ ${MODULE_LOCK:-no} == yes && $(sysctl -n kernel.modules_disabled) == 1 ]];
 else
   echo "  [info] kernel module lock applies after reboot (MODULE_LOCK=${MODULE_LOCK:-no}, now: $(sysctl -n kernel.modules_disabled))"
 fi
+
+tn "commands reject a mistyped option (selftest --quite)" secbox selftest --quite
+tn "commands reject extra arguments (health --quiet x)"   secbox health --quiet x
+tn "backup rejects an unknown option"                     secbox backup --everything
 
 echo "== 16. ACSC Essential Eight"
 for m in /tmp /var/tmp /home; do

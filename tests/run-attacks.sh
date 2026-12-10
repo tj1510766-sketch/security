@@ -7,7 +7,7 @@
 # Safe on a live server: test devices testa/testb are revoked at the end, temporary
 # firewall rules are removed by regenerating the firewall, the test ban is lifted.
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 [[ $EUID -eq 0 ]] || { echo "run as root"; exit 1; }
 for d in testa testb; do
   [[ -f /etc/secbox/clients/$d.conf ]] && { echo "device '$d' already exists; remove it first"; exit 1; }

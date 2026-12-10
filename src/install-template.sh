@@ -39,7 +39,7 @@ SMTP_BLOCK="${SMTP_BLOCK:-auto}"       # yes = VPN devices cannot send mail dire
 LOCK_CLOUD_USERS="${LOCK_CLOUD_USERS:-yes}"  # yes = disable unused default cloud logins (linuxuser/ubuntu)
 # =============================================================================
 
-SECBOX_VERSION="1.0.0"
+SECBOX_VERSION="1.1.0"
 WG_NET4_PREFIX="10.66.66"
 WG_NET6_PREFIX="fd42:42:42::"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
@@ -106,7 +106,8 @@ apt-get "${APT_OPTS[@]}" install --no-install-recommends \
   wireguard wireguard-tools qrencode nftables unbound dns-root-data bind9-dnsutils \
   fail2ban python3-systemd aide aide-common auditd apparmor apparmor-utils chrony \
   unattended-upgrades needrestart lynis curl ca-certificates gnupg openssl \
-  libpam-tmpdir apt-show-versions whiptail jq conntrack debsums libpam-google-authenticator distro-info
+  libpam-tmpdir apt-show-versions whiptail jq conntrack debsums libpam-google-authenticator distro-info \
+  ssh-audit python3-apt
 if [[ $IPS_MODE != off ]]; then
   if apt-get "${APT_OPTS[@]}" install --no-install-recommends suricata; then
     command -v suricata-update >/dev/null || apt-get "${APT_OPTS[@]}" install --no-install-recommends suricata-update \
@@ -187,6 +188,10 @@ cat >/usr/local/sbin/secbox-e8 <<'SECBOX_E8_EOF'
 __SECBOX_E8__
 SECBOX_E8_EOF
 chmod 750 /usr/local/sbin/secbox-e8
+cat >/usr/local/sbin/secbox-vulnscan <<'SECBOX_VULNSCAN_EOF'
+__SECBOX_VULNSCAN__
+SECBOX_VULNSCAN_EOF
+chmod 750 /usr/local/sbin/secbox-vulnscan
 install -d -m 700 /var/lib/secbox/devices
 
 [[ -n $NTFY_TOPIC ]] || NTFY_TOPIC="secbox-$(openssl rand -hex 12)"
@@ -334,6 +339,10 @@ systemctl enable nftables >/dev/null 2>&1
 step "Setting up private DNS with malware/ad/tracker blocking"
 install -d /etc/unbound/unbound.conf.d
 [[ -f /etc/unbound/secbox-blocklist.conf ]] || echo "server:" >/etc/unbound/secbox-blocklist.conf
+# Encrypted-DNS provider names (cloudflare-dns.com, dns.google, ...): filled in by
+# 'secbox doh-refresh' below; refused so browsers fall back to SecBox DNS.
+[[ -f /etc/unbound/secbox-doh.conf ]] || echo "server:" >/etc/unbound/secbox-doh.conf
+chmod 644 /etc/unbound/secbox-doh.conf
 cat >/etc/unbound/secbox-policy.conf <<'EOF'
 # SecBox policy: tell browsers/OSes not to bypass this resolver
 server:
@@ -414,6 +423,7 @@ forward-zone:
 
 include: "/etc/unbound/secbox-blocklist.conf"
 include: "/etc/unbound/secbox-policy.conf"
+include: "/etc/unbound/secbox-doh.conf"
 EOF
 install -d /etc/systemd/system/unbound.service.d
 printf '[Unit]\nAfter=wg-quick@wg0.service\nWants=wg-quick@wg0.service\n[Service]\nRestart=on-failure\nRestartSec=5\n' \
@@ -439,6 +449,7 @@ if [[ -z $(dig +short +time=5 +tries=2 @127.0.0.1 archive.ubuntu.com A || true) 
 fi
 /usr/local/sbin/secbox set DNS_LOGGING "$DNS_LOGGING" >/dev/null || echo "WARNING: could not apply DNS logging setting"
 /usr/local/sbin/secbox blocklist-update || echo "Blocklist download failed for now; it retries weekly (run: sudo secbox blocklist-update)"
+/usr/local/sbin/secbox doh-refresh --quiet || echo "Encrypted-DNS provider lookup failed for now; it retries daily (run: sudo secbox doh-refresh)"
 
 # ----------------------------------------------------------------------------- 8. SSH hardening
 step "Hardening SSH (keys only, modern crypto, no root)"
@@ -608,6 +619,25 @@ Unattended-Upgrade::Automatic-Reboot-Time "${REBOOT_TIME}";
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
 EOF
+# Patch twice a day. Ubuntu's defaults refresh the package lists at a random time up to
+# 12h late and install once a day, so a fix published just after the install run could
+# wait ~36h (Essential Eight: 48h for exploited vulnerabilities). Refresh lists an hour
+# before each of two install runs: worst case ~13h.
+install -d /etc/systemd/system/apt-daily.timer.d /etc/systemd/system/apt-daily-upgrade.timer.d
+cat >/etc/systemd/system/apt-daily.timer.d/secbox.conf <<'EOF'
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 5,17:00
+RandomizedDelaySec=30m
+EOF
+cat >/etc/systemd/system/apt-daily-upgrade.timer.d/secbox.conf <<'EOF'
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 6,18:00
+RandomizedDelaySec=30m
+EOF
+systemctl daemon-reload
+systemctl restart apt-daily.timer apt-daily-upgrade.timer
 
 # ----------------------------------------------------------------------------- 11b. intrusion prevention
 step "Intrusion prevention (Suricata inline IPS): $IPS_MODE"
@@ -927,6 +957,17 @@ OLD_PASS_LINE=""
 chown "$ADMIN_USER:$ADMIN_USER" "$CRED"; chmod 600 "$CRED"
 
 step "Sealing the trusted state (tamper detection baseline)"
+# Vulnerability scan: the keys present at install time are the approved ones; any key
+# added later is flagged until approved (sudo secbox vulnscan keys approve ...).
+if [[ ! -s /etc/secbox/approved-keys.txt ]]; then
+  for f in "$AK" /root/.ssh/authorized_keys; do
+    [[ -s $f ]] || continue
+    while read -r k; do ssh-keygen -l -E sha256 -f - <<<"$k" 2>/dev/null | awk -v d="$(date -u +%F)" '{print $2 "  # approved at install " d}'; done \
+      < <(grep -E '^(ssh-|ecdsa-|sk-)' "$f" || true)
+  done | sort -u >/etc/secbox/approved-keys.txt
+  chmod 644 /etc/secbox/approved-keys.txt
+fi
+/usr/local/sbin/secbox vulnscan run --quiet || echo "First vulnerability scan failed for now; it runs weekly (sudo secbox vulnscan run)"
 /usr/local/sbin/secbox seal || echo "WARNING: could not create the tamper seal (run: sudo secbox seal)"
 
 trap - ERR
