@@ -24,7 +24,7 @@ sha256sum -c SHA256SUMS && sudo bash secbox-install.sh
 
 That's all: 3–6 minutes later the gateway is running, and `~/SECBOX-FIRST-LOGIN.txt` on the admin account tells you what to do next. **Read [section 3](#3-install) first** for the two minutes of preparation (Vultr account security, SSH key, firewall group). It's what keeps you from locking yourself out. Updating later is the same three lines; your keys, devices and settings are kept.
 
-Only download SecBox from this repository's [Releases](https://github.com/tj1510766-sketch/security/releases). See [SECURITY.md](SECURITY.md) to report a problem privately, and [CONTRIBUTING.md](CONTRIBUTING.md) for how changes are made.
+Only download SecBox from this repository's [Releases](https://github.com/tj1510766-sketch/security/releases). SecBox is **source-available**: you may install, run and audit it, but not redistribute or modify it — see [LICENSE](LICENSE). Report a problem privately via [SECURITY.md](SECURITY.md); [CONTRIBUTING.md](CONTRIBUTING.md) explains how changes are made.
 
 ---
 

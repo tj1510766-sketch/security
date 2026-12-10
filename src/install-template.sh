@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  SecBox — hardened VPN security gateway for Vultr
+#  Copyright (c) 2026 tj1510766-sketch. All rights reserved.
+#  Source-available: you may install and run SecBox on your own servers and read
+#  this source to audit it. You may NOT redistribute or modify it. See LICENSE:
+#  https://github.com/tj1510766-sketch/security/blob/main/LICENSE
 #  Target: fresh Vultr instance running Ubuntu 24.04 LTS (x64 or ARM)
 #
 #  USAGE (deploy Ubuntu 24.04 on Vultr with your SSH key selected, then):
