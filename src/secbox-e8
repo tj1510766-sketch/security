@@ -250,6 +250,64 @@ cmd_history() {
   done < <(tail -n +2 "$E8_DIR/history.tsv")
 }
 
+# ----------------------------------------------------------------------------- traceability map
+# Each question -> the official ACSC Essential Eight Maturity Model (November 2023) Maturity Level
+# One requirement it assesses, quoted verbatim. The published model assigns NO per-requirement
+# identifier, so (per policy) we cite the strategy and quote the requirement; we never invent IDs.
+# SUPPORT = a supporting practice toward the strategy with no single Level One line to quote.
+# Columns: question-id <TAB> ML1|SUPPORT <TAB> official requirement wording
+ml1map() { cat <<'E8MAP'
+b_mfa_email	ML1	Multi-factor authentication is used to authenticate users to their organisation’s online services that process, store or communicate their organisation’s sensitive data.
+b_mfa_finance	ML1	Multi-factor authentication is used to authenticate users to third-party online services that process, store or communicate their organisation’s sensitive data.
+b_mfa_cloud	ML1	Multi-factor authentication is used to authenticate users to third-party online services that process, store or communicate their organisation’s sensitive data.
+b_mfa_remote	ML1	Multi-factor authentication is used to authenticate users to their organisation’s online services that process, store or communicate their organisation’s sensitive data.
+b_bak_auto	ML1	Backups of data, applications and settings are performed and retained in accordance with business criticality and business continuity requirements.
+b_bak_offline	ML1	Backups of data, applications and settings are retained in a secure and resilient manner.
+b_bak_test	ML1	Restoration of data, applications and settings from backups to a common point in time is tested as part of disaster recovery exercises.
+b_bak_access	ML1	Unprivileged user accounts cannot access backups belonging to other user accounts.  Unprivileged user accounts are prevented from modifying and deleting backups.
+b_bak_retain	ML1	Backups of data, applications and settings are performed and retained in accordance with business criticality and business continuity requirements.
+b_bak_sync	ML1	Backups of data, applications and settings are synchronised to enable restoration to a common point in time.
+b_pat_network	ML1	Patches, updates or other vendor mitigations for vulnerabilities in operating systems of internet-facing servers and internet-facing network devices are applied within 48 hours of release when vulnerabilities are assessed as critical by vendors or when working exploits exist.  Operating systems that are no longer supported by vendors are replaced.
+b_pat_assets	ML1	An automated method of asset discovery is used at least fortnightly to support the detection of assets for subsequent vulnerability scanning activities.
+b_pat_online	ML1	Patches, updates or other vendor mitigations for vulnerabilities in online services are applied within 48 hours of release when vulnerabilities are assessed as critical by vendors or when working exploits exist.  Patches, updates or other vendor mitigations for vulnerabilities in online services are applied within two weeks of release when vulnerabilities are assessed as non-critical by vendors and no working exploits exist.
+b_pat_check	ML1	A vulnerability scanner is used at least weekly to identify missing patches or updates for vulnerabilities in office productivity suites, web browsers and their extensions, email clients, PDF software, and security products.  A vulnerability scanner is used at least fortnightly to identify missing patches or updates for vulnerabilities in operating systems of workstations, non-internet-facing servers and non-internet-facing network devices.
+b_adm_separate	ML1	Privileged users are assigned a dedicated privileged user account to be used solely for duties requiring privileged access.  Privileged user accounts (excluding those explicitly authorised to access online services) are prevented from accessing the internet, email and web services.
+b_adm_list	ML1	Requests for privileged access to systems, applications and data repositories are validated when first requested.
+b_adm_review	SUPPORT	
+b_mac_policy	ML1	Microsoft Office macros are disabled for users that do not have a demonstrated business requirement.  Microsoft Office macros in files originating from the internet are blocked.
+b_hard_policy	ML1	Web browser security settings cannot be changed by users.
+b_ac_approve	SUPPORT	
+d_os_upd	ML1	Patches, updates or other vendor mitigations for vulnerabilities in operating systems of workstations, non-internet-facing servers and non-internet-facing network devices are applied within one month of release.  Patches, updates or other vendor mitigations for vulnerabilities in operating systems of internet-facing servers and internet-facing network devices are applied within 48 hours of release when vulnerabilities are assessed as critical by vendors or when working exploits exist.
+d_os_sup	ML1	Operating systems that are no longer supported by vendors are replaced.
+d_pat_apps	ML1	Patches, updates or other vendor mitigations for vulnerabilities in office productivity suites, web browsers and their extensions, email clients, PDF software, and security products are applied within two weeks of release.
+d_pat_unsup	ML1	Office productivity suites, web browsers and their extensions, email clients, PDF software, Adobe Flash Player, and security products that are no longer supported by vendors are removed.
+d_pat_mobile	ML1	Patches, updates or other vendor mitigations for vulnerabilities in office productivity suites, web browsers and their extensions, email clients, PDF software, and security products are applied within two weeks of release.
+d_adm_std	ML1	Privileged users are assigned a dedicated privileged user account to be used solely for duties requiring privileged access.
+d_adm_web	ML1	Privileged user accounts (excluding those explicitly authorised to access online services) are prevented from accessing the internet, email and web services.
+d_ac_win	ML1	Application control is implemented on workstations.  Application control is applied to user profiles and temporary folders used by operating systems, web browsers and email clients.  Application control restricts the execution of executables, software libraries, scripts, installers, compiled HTML, HTML applications and control panel applets to an organisation-approved set.
+d_ac_mac	SUPPORT	
+d_ac_linux	SUPPORT	
+d_ac_mobile	SUPPORT	
+d_mac_inet	ML1	Microsoft Office macros in files originating from the internet are blocked.
+d_mac_off	ML1	Microsoft Office macros are disabled for users that do not have a demonstrated business requirement.
+d_mac_av	ML1	Microsoft Office macro antivirus scanning is enabled.
+d_mac_lock	ML1	Microsoft Office macro security settings cannot be changed by users.
+d_hard_ads	ML1	Web browsers do not process web advertisements from the internet.
+d_hard_java	ML1	Internet Explorer 11 is disabled or removed.  Web browsers do not process Java from the internet.
+d_hard_lock	ML1	Web browser security settings cannot be changed by users.
+d_bak	ML1	Backups of data, applications and settings are performed and retained in accordance with business criticality and business continuity requirements.
+g_mfa	ML1	Multi-factor authentication is used to authenticate users to their organisation’s online services that process, store or communicate their organisation’s sensitive data.  Multi-factor authentication uses either: something users have and something users know, or something users have that is unlocked by something users know or are.
+g_patch_os	ML1	Patches, updates or other vendor mitigations for vulnerabilities in operating systems of internet-facing servers and internet-facing network devices are applied within 48 hours of release when vulnerabilities are assessed as critical by vendors or when working exploits exist.
+g_patch_apps	ML1	Patches, updates or other vendor mitigations for vulnerabilities in office productivity suites, web browsers and their extensions, email clients, PDF software, and security products are applied within two weeks of release.
+g_backups	ML1	Restoration of data, applications and settings from backups to a common point in time is tested as part of disaster recovery exercises.
+g_admin	ML1	Privileged user accounts (excluding those explicitly authorised to access online services) are prevented from accessing the internet, email and web services.  Unprivileged user accounts cannot logon to privileged operating environments.
+g_hardening	SUPPORT	
+g_appctl	ML1	Application control is applied to user profiles and temporary folders used by operating systems, web browsers and email clients.
+E8MAP
+}
+ml1_for() { ml1map | awk -F'\t' -v q="$1" '$1==q{print $2"\t"$3; exit}'; }
+bank() { questions_all; }   # raw question bank (for the gap assessment form)
+
 # ----------------------------------------------------------------------------- printable report
 h() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' <<<"$1"; }
 
@@ -448,6 +506,9 @@ main() {
     history)   cmd_history ;;
     report)    cmd_report "$@" ;;
     strategies) strategies ;;
+    ml1map)    ml1map ;;
+    ml1_for)   ml1_for "${1:-}" ;;
+    bank)      bank ;;
     questions) questions "${1:-business}" "${2:-}" ;;
     answer)    [[ $# -eq 3 ]] || die "usage: answer <business|device:NAME> <id> <yes|no|unsure|na|clear>"
                questions_all | cut -d'|' -f5 | grep -qx "$2" || die "unknown question id: $2"

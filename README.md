@@ -512,6 +512,36 @@ sudo secbox e8-assess report --export
 ```
 Assessment data is kept in `/var/lib/secbox/e8/` (root-only) and included in nothing sent off the server.
 
+### 10.3 Paid "gap assessment" for clients (`sudo secbox gap`)
+
+A separate, paid path for **assessing someone else's business**. A client you've invoiced scans a QR code, answers the Essential Eight questions on their phone, and you review the answers and issue a **signed, professional report** — all on your own gateway, nothing through a third party. It's deliberately kept apart from the gateway's own assessment and from the VPN devices you run.
+
+**How it works**
+1. **Record payment, create the client.** `sudo secbox gap add acme --invoice INV-1007 --email owner@acme.example`. Only the client name, invoice number, date and email are stored — never card or bank details. (A future online-payment hook can call the same internal step; no public endpoint is built.)
+2. **Give them the QR code.** `add` issues a **time-limited** WireGuard profile (default 14 days, `GAP_VALID_DAYS`) shown as a QR code and PNG, plus a printable instruction sheet in your home folder. Re-show any time with `sudo secbox gap qr acme`.
+3. **They fill in the form.** That profile can reach **only the assessment form** on the gateway's VPN address — no internet, no other devices, no other clients, no SSH, no DNS. The form is mobile-friendly, plain-English, saves and resumes, and lets them attach a screenshot as evidence (images only, re-encoded on the server to strip hidden data). A per-client secret token in the link is a second layer. You're alerted when they first open it, and when they submit; the profile is **revoked automatically** on submit or expiry.
+4. **You review.** `sudo secbox gap review acme`. Mark each item's **evidence level** — `verified` (you saw proof — requires a note or an attached screenshot), `client-reported`, or `not-assessed` — with `sudo secbox gap mark acme <business|device:NAME> <qid> verified "what you checked"`. Adjust any answer after talking to them with `sudo secbox gap adjust ...` (the change is recorded). Client-reported items are **never** presented as verified.
+5. **Issue the report.** `sudo secbox gap finalise acme` renders a numbered, signed **PDF** (with a detached signature and SHA-256), locks it read-only, and records it in an append-only ledger. `sudo secbox gap send acme` emails it to the client (Resend) — only when you run it. On submit, a **draft** is emailed to your admin address at high priority for human-in-the-loop review first.
+
+**The report is built to be defensible.** Every finding traces to the client's own answer (the evidence), its evidence level, and the specific **ACSC Essential Eight Maturity Model (November 2023), Maturity Level One** requirement — quoted **verbatim** from the published model (the model assigns no per-requirement IDs, so the strategy is cited and the requirement quoted; nothing is invented). It carries a method-and-scope note, a prioritised fix plan, an assessor statement (your name, qualifications, dates, "valid as at", recommended reassessment within 12 months, and disclosure that you also offer remediation), a full traceability appendix (requirement → question → answer → evidence level → result), and a document-control block with a unique ID (e.g. `SBX-2026-0001`) and version in **every page footer**. It states plainly that it is a self-assessment reviewed by a consultant — **not an audit or certification**; formal certification needs an independent assessor.
+
+**Verify any report** (anyone, offline): keep the three files issued together and run `sha256sum -c <file>.pdf.sha256` and the OpenSSL signature check printed in the report, or `sudo secbox gap verify <file>.pdf` on the gateway. Changing a single byte makes verification fail. Finalised reports are read-only; corrections create a **new version** with a change log, and old versions are kept.
+
+| Command | Does |
+|---|---|
+| `gap add <client> --invoice <n> --email <addr> [--valid-days N]` | Create a paid client, issue the QR |
+| `gap list` / `gap qr <client>` | List clients / re-show a client's QR, link and sheet |
+| `gap review <client>` | Show answers and evidence levels |
+| `gap mark <client> <target> <qid> <verified\|client-reported\|not-assessed> ["note"]` | Set an evidence level |
+| `gap adjust <client> <target> <qid> <yes\|no\|unsure\|na>` | Change an answer (recorded) |
+| `gap finalise <client>` / `gap send <client>` | Sign & lock the PDF / email it to the client |
+| `gap verify <file.pdf>` | Check a report's signature |
+| `gap keep <client> yes` / `gap delete <client>` | Keep answers past retention / erase a client now |
+
+**Security & privacy.** The form runs **unprivileged** (`secbox-gap`) under strict systemd sandboxing, bound only to the VPN interface, with CSRF protection, strict security headers, output escaping, and request-size and rate limits; it never touches WireGuard or the firewall. Each client's data lives in its own root-and-service-only folder; one client can never see another. A client's answers are deleted **90 days** after their report (`GAP_RETENTION_DAYS`, configurable; `gap keep` opts out) — the signed report and ledger are retained. Everything stays on your gateway. The signed PDF needs WeasyPrint and Pillow, installed by the installer and used only on your side, off the client-facing path.
+
+Assessment data is kept in `/var/lib/secbox-gap/<client>/` (root and the sandboxed form user only).
+
 ---
 
 ## 11. Alerts: what they mean and what to do
@@ -1059,6 +1089,7 @@ It creates two **simulated devices**: network namespaces running real WireGuard 
 - **Hardening:** server DNS filtered, blocked modules, noexec everywhere, cron and compiler restrictions, disabled cloud login, console login alerts, sealed logs, module lock
 - **Essential Eight:** app control, apt still working, `su` restriction, last-login tracking, backup restore test, a **real MFA login** with a live authenticator code (wrong code refused, key alone refused), auto-revert
 - **Control panel:** the Essential Eight screens driven with scripted key presses (`tests/panel-e8-test.sh`)
+- **Gap assessment** (`tests/gap-e2e.sh`, 25 checks): gives a paid client a real tunnel and proves the profile reaches **only** the form (internet, DNS, SSH and other devices all blocked), a wrong token and bad CSRF are refused, two clients can't read each other, script tags / path traversal / oversized bodies / request floods are escaped or rejected, a non-image upload is refused, and the report finalises to a **signed, read-only PDF** that verifies — until one byte is changed — with a complete traceability appendix quoting the official ASD wording, and a client-reported item never renders as verified
 - **Vulnerability scan** (`tests/vulnscan-e2e.sh`, 88 checks): plants a world-writable file, a weakened kernel setting, a listening service, a SUID copy of `true` and a vulnerable test package (with a local "security" update), then checks each is detected, `--dry-run` changes nothing, a failed fix rolls back, `--all-safe` repairs everything that can be repaired, the re-scan is clean, SSH and the VPN still work, injected text in the vulnerability data can't run commands or markup, and reports reach a fake local email endpoint. It also runs **auto-fix** the way the weekly job does: safe fixes applied unattended, a risky SSH-permission fix left for the admin, alerts and email subject correct, a failing fix rolled back and auto-fix paused until resumed, and nothing changed while off. Phone alerts are kept in the log during the test, so none reach your phone. Uses fixture data only: nothing is downloaded or emailed. Its panel menu, including the auto-fix switch, is tested by `tests/panel-vulnscan-test.sh` (11 checks).
 
 ### Attack simulation

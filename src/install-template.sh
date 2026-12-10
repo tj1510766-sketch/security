@@ -38,13 +38,20 @@ AUTO_QUARANTINE="${AUTO_QUARANTINE:-no}"    # yes = cut a device off automatical
 DOH_BLOCK="${DOH_BLOCK:-yes}"          # stop apps bypassing SecBox with their own encrypted DNS
 DNS_LOGGING="${DNS_LOGGING:-yes}"      # record which services each device contacts (for reports)
 DATA_RETENTION_DAYS="${DATA_RETENTION_DAYS:-1}"  # days of per-device activity logs to keep, then auto-delete
+GAP_PORT="${GAP_PORT:-8695}"           # gap-assessment form port (VPN-only)
+GAP_VALID_DAYS="${GAP_VALID_DAYS:-14}" # how long a client gap-assessment link works
+GAP_RETENTION_DAYS="${GAP_RETENTION_DAYS:-90}"  # delete a client's answers this long after their report
+GAP_ASSESSOR_NAME="${GAP_ASSESSOR_NAME:-}"       # your name on the report
+GAP_ASSESSOR_QUALS="${GAP_ASSESSOR_QUALS:-}"     # your qualifications on the report
+GAP_ASSESSOR_BUSINESS="${GAP_ASSESSOR_BUSINESS:-}"  # your business name on the report
+GAP_ASSESSOR_CONTACT="${GAP_ASSESSOR_CONTACT:-}"    # your contact details on the report
 BLOCKLIST_EXTRA="${BLOCKLIST_EXTRA:-}" # extra blocklist URLs (space-separated)
 MODULE_LOCK="${MODULE_LOCK:-auto}"     # yes = lock kernel module loading after boot (blocks rootkit modules)
 SMTP_BLOCK="${SMTP_BLOCK:-auto}"       # yes = VPN devices cannot send mail directly on port 25 (anti-spam)
 LOCK_CLOUD_USERS="${LOCK_CLOUD_USERS:-yes}"  # yes = disable unused default cloud logins (linuxuser/ubuntu)
 # =============================================================================
 
-SECBOX_VERSION="1.3.0"
+SECBOX_VERSION="1.4.0"
 WG_NET4_PREFIX="10.66.66"
 WG_NET6_PREFIX="fd42:42:42::"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
@@ -112,7 +119,7 @@ apt-get "${APT_OPTS[@]}" install --no-install-recommends \
   fail2ban python3-systemd aide aide-common auditd apparmor apparmor-utils chrony \
   unattended-upgrades needrestart lynis curl ca-certificates gnupg openssl \
   libpam-tmpdir apt-show-versions whiptail jq conntrack debsums libpam-google-authenticator distro-info \
-  ssh-audit python3-apt
+  ssh-audit python3-apt weasyprint python3-pil
 if [[ $IPS_MODE != off ]]; then
   if apt-get "${APT_OPTS[@]}" install --no-install-recommends suricata; then
     command -v suricata-update >/dev/null || apt-get "${APT_OPTS[@]}" install --no-install-recommends suricata-update \
@@ -199,6 +206,98 @@ SECBOX_VULNSCAN_EOF
 chmod 750 /usr/local/sbin/secbox-vulnscan
 install -d -m 700 /var/lib/secbox/devices
 
+# ----------------------------------------------------------------------------- gap assessment (paid)
+step "Installing the gap-assessment form and signing service"
+cat >/usr/local/sbin/secbox-gapform <<'SECBOX_GAPFORM_EOF'
+__SECBOX_GAPFORM__
+SECBOX_GAPFORM_EOF
+chmod 755 /usr/local/sbin/secbox-gapform
+
+# dedicated unprivileged user for the client-facing form (never runs as root)
+id -u secbox-gap >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --no-create-home \
+  --shell /usr/sbin/nologin --user-group secbox-gap
+
+install -d -m 750 -o root -g secbox-gap /var/lib/secbox-gap
+install -d -m 700 /etc/secbox/gap
+
+# question bank + strategy names shared (read-only) with the form
+install -d -m 755 /usr/local/share/secbox
+/usr/local/sbin/secbox-e8 bank >/usr/local/share/secbox/gap-bank.tsv 2>/dev/null || true
+/usr/local/sbin/secbox-e8 strategies >/usr/local/share/secbox/gap-strategies.tsv 2>/dev/null || true
+chmod 644 /usr/local/share/secbox/gap-bank.tsv /usr/local/share/secbox/gap-strategies.tsv 2>/dev/null || true
+
+# the client-facing form: unprivileged, VPN-only, strict systemd sandbox, no outbound network
+cat >/etc/systemd/system/secbox-gapform.service <<EOF
+[Unit]
+Description=SecBox Essential Eight gap-assessment form (VPN-only)
+After=network-online.target wg-quick@wg0.service nftables.service
+Wants=wg-quick@wg0.service
+StartLimitIntervalSec=0
+[Service]
+User=secbox-gap
+Group=secbox-gap
+Environment=GAP_BIND=${WG_NET4_PREFIX}.1 GAP_PORT=${GAP_PORT} GAP_DIR=/var/lib/secbox-gap GAP_BANK=/usr/local/share/secbox/gap-bank.tsv GAP_STRAT=/usr/local/share/secbox/gap-strategies.tsv
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/secbox-gapform
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/secbox-gap
+ReadOnlyPaths=/usr/local/share/secbox
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @obsolete @mount @swap @reboot @raw-io
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+MemoryMax=256M
+TasksMax=64
+IPAddressDeny=any
+IPAddressAllow=localhost ${WG_NET4_PREFIX}.0/24 ${WG_NET6_PREFIX}/64
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# root-side reaper: revoke on submit/expiry, re-encode screenshots, first-use alert
+cat >/etc/systemd/system/secbox-gap-reap.service <<'EOF'
+[Unit]
+Description=SecBox gap-assessment reaper (revoke/expire/ingest)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/secbox gap reap
+EOF
+cat >/etc/systemd/system/secbox-gap-reap.path <<'EOF'
+[Unit]
+Description=Watch the gap spool and run the reaper promptly
+[Path]
+PathModified=/var/lib/secbox-gap/.wake
+Unit=secbox-gap-reap.service
+[Install]
+WantedBy=multi-user.target
+EOF
+: >/var/lib/secbox-gap/.wake; chown root:secbox-gap /var/lib/secbox-gap/.wake; chmod 660 /var/lib/secbox-gap/.wake
+
+systemctl daemon-reload
+systemctl enable --now secbox-gapform.service >/dev/null 2>&1 || echo "WARNING: gap form did not start (starts once the VPN is up)"
+systemctl enable --now secbox-gap-reap.path >/dev/null 2>&1 || true
+
+
 [[ -n $NTFY_TOPIC ]] || NTFY_TOPIC="secbox-$(openssl rand -hex 12)"
 cat >/etc/secbox/secbox.env <<EOF
 # SecBox settings. After editing, run: sudo secbox firewall
@@ -222,6 +321,13 @@ UPLOAD_ALERT_MB="$UPLOAD_ALERT_MB"
 AUTO_QUARANTINE="$AUTO_QUARANTINE"
 DNS_LOGGING="$DNS_LOGGING"
 DATA_RETENTION_DAYS="$DATA_RETENTION_DAYS"
+GAP_PORT="$GAP_PORT"
+GAP_VALID_DAYS="$GAP_VALID_DAYS"
+GAP_RETENTION_DAYS="$GAP_RETENTION_DAYS"
+GAP_ASSESSOR_NAME="$GAP_ASSESSOR_NAME"
+GAP_ASSESSOR_QUALS="$GAP_ASSESSOR_QUALS"
+GAP_ASSESSOR_BUSINESS="$GAP_ASSESSOR_BUSINESS"
+GAP_ASSESSOR_CONTACT="$GAP_ASSESSOR_CONTACT"
 MODULE_LOCK="$MODULE_LOCK"
 SMTP_BLOCK="$SMTP_BLOCK"
 SSH_MFA="$SSH_MFA"

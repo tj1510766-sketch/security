@@ -633,6 +633,56 @@ menu_protection() {
   done
 }
 
+gap_pick() { # prompt -> choose a gap client
+  local items=() c st
+  for c in "/var/lib/secbox-gap"/*/; do
+    [[ -f $c/meta ]] || continue; c=$(basename "$c")
+    st=$(grep -m1 '^status=' "/var/lib/secbox-gap/$c/meta" 2>/dev/null | cut -d= -f2)
+    items+=("$c" "${st:-?}")
+  done
+  [[ ${#items[@]} -gt 0 ]] || { msg "No gap-assessment clients yet. Use 'New paid client'."; return 1; }
+  menu "$1" "${items[@]}"
+}
+menu_gap() {
+  local c n inv em
+  while true; do
+    c=$(menu "Gap assessment — paid client Essential Eight assessments (form on their phone, you issue a signed report)." \
+      list    "List clients and their status" \
+      new     "New paid client (records invoice, issues QR)" \
+      qr      "Show a client's QR code, link & instruction sheet" \
+      review  "Review a client's answers" \
+      final   "Finalise & sign a client's report" \
+      send    "Email a finalised report to the client" \
+      verify  "Verify a signed report PDF" \
+      del     "Delete a client's data" \
+      help    "How this works" \
+      back    "<- Back") || return
+    case $c in
+      list)   show_cmd "Gap clients" "$SB" gap list ;;
+      new)    n=$(input "Short client name (letters, numbers, - or _):" "") || continue
+              [[ -n $n ]] || continue
+              inv=$(input "Invoice number (record of payment):" "") || continue
+              em=$(input "Client email address:" "") || continue
+              ask "Create PAID gap-assessment client '$n' (invoice $inv)?\n\nOnly do this once payment is recorded." \
+                && run_term "$SB" gap add "$n" --invoice "$inv" --email "$em" ;;
+      qr)     n=$(gap_pick "Show QR / link for which client?") || continue; run_term "$SB" gap qr "$n" ;;
+      review) n=$(gap_pick "Review which client?") || continue; show_cmd "Review: $n" "$SB" gap review "$n" ;;
+      final)  n=$(gap_pick "Finalise which client's report?") || continue
+              ask "Finalise and SIGN the report for '$n'?\n\nThis locks a numbered PDF. Corrections create a new version." \
+                && run_term "$SB" gap finalise "$n" ;;
+      send)   n=$(gap_pick "Email which client's report?") || continue
+              ask "Email the finalised report to '$n' now?" && run_term "$SB" gap send "$n" ;;
+      verify) local f; f=$(input "Full path to the report PDF to verify:" "") || continue
+              [[ -n $f ]] && show_cmd "Verify report" "$SB" gap verify "$f" ;;
+      del)    n=$(gap_pick "Delete which client's data?") || continue
+              ask_no "Delete ALL data for gap client '$n' (answers, evidence, reports)? This cannot be undone." \
+                && run_term "$SB" gap delete "$n" --yes ;;
+      help)   msg "1. Record payment, then 'New paid client' — you get a QR code and a printable sheet.\n2. The client scans it, connects over the VPN, and fills in the form on their phone. They can only reach the form — nothing else.\n3. You're alerted when they open it and when they submit. A draft report is emailed to you.\n4. 'Review' their answers; mark items Verified (needs a note or screenshot) or leave them Client-reported.\n5. 'Finalise & sign' creates a numbered, signed PDF. 'Email' sends it to the client.\n\nThe report quotes the official ASD Essential Eight wording and can be verified by anyone." ;;
+      back)   return ;;
+    esac
+  done
+}
+
 menu_monitor() {
   local c
   while true; do
@@ -936,6 +986,7 @@ main() {
       devices "VPN devices — add, QR code, revoke" \
       review  "Device security & privacy review — find & fix weak spots" \
       e8      "Essential Eight assessment — maturity score, fix list, printable report" \
+      gap     "Gap assessment clients — paid client assessments & signed reports" \
       vulns   "Vulnerability scan — find & fix weaknesses on this server" \
       data    "Data & leak protection — monitor & stop data leaving devices" \
       protect "Protection settings — SSH, isolation, website blocking" \
@@ -948,6 +999,7 @@ main() {
       devices) menu_devices ;;
       review)  menu_review ;;
       e8)      menu_e8 ;;
+      gap)     menu_gap ;;
       vulns)   menu_vulnscan ;;
       data)    menu_data ;;
       protect) menu_protection ;;

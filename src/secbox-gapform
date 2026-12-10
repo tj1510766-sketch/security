@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+# =============================================================================
+#  secbox-gapform — VPN-only Essential Eight gap-assessment form (client-facing)
+#  Part of SecBox. Runs UNPRIVILEGED (user secbox-gap) under strict systemd
+#  sandboxing, bound ONLY to the VPN interface address. Python standard library
+#  only: no third-party packages, no external scripts, fonts or analytics.
+#
+#  It never touches WireGuard, nftables or any privileged state. It writes only
+#  inside one client's own folder, and signals the root side (revoke on submit,
+#  image re-encode, first-use alert) by dropping marker files in a spool dir
+#  that a systemd .path unit watches. Untrusted image bytes are NOT decoded
+#  here; they are quarantined for the root ingest step to re-encode.
+# =============================================================================
+import os, re, sys, json, time, html, hmac, hashlib, secrets, threading, signal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+BIND        = os.environ.get("GAP_BIND", "127.0.0.1")
+PORT        = int(os.environ.get("GAP_PORT", "8695"))
+GAP_DIR     = os.environ.get("GAP_DIR", "/var/lib/secbox-gap")
+BANK_FILE   = os.environ.get("GAP_BANK", "/usr/local/share/secbox/gap-bank.tsv")
+STRAT_FILE  = os.environ.get("GAP_STRAT", "/usr/local/share/secbox/gap-strategies.tsv")
+MAX_BODY    = int(os.environ.get("GAP_MAX_BODY", str(2 * 1024 * 1024)))      # 2 MiB request cap
+MAX_IMG     = int(os.environ.get("GAP_MAX_UPLOAD", str(3 * 1024 * 1024)))    # 3 MiB per screenshot
+MAX_FIELD   = 4000                                                           # chars per text field
+OSES        = ("windows", "macos", "linux", "ios", "android")
+ANSWERS     = ("yes", "no", "unsure", "na")
+NAME_RE     = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+QID_RE      = re.compile(r"^[a-z0-9_]{1,40}$")
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy":
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; "
+        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), camera=(), microphone=()",
+    "Cache-Control": "no-store, max-age=0",
+}
+
+# ----------------------------------------------------------------- question bank (read once)
+def load_bank():
+    strat = {}
+    try:
+        for ln in open(STRAT_FILE, encoding="utf-8"):
+            p = ln.rstrip("\n").split("|")
+            if len(p) >= 3:
+                strat[p[0]] = p[2]
+    except OSError:
+        pass
+    biz, dev = [], []
+    try:
+        for ln in open(BANK_FILE, encoding="utf-8"):
+            p = ln.rstrip("\n").split("|")
+            if len(p) < 8:
+                continue
+            scope, strategy, weight, oslist, qid, fixtitle, question, fix = p[:8]
+            item = {"scope": scope, "strategy": strategy, "sname": strat.get(strategy, strategy),
+                    "os": oslist, "id": qid, "q": question, "fix": fix}
+            if scope == "business":
+                biz.append(item)
+            elif scope == "device":
+                dev.append(item)
+    except OSError:
+        pass
+    return biz, dev
+
+BIZ_Q, DEV_Q = load_bank()
+
+def dev_q_for(osname):
+    return [q for q in DEV_Q if osname in q["os"].split(",")]
+
+# ----------------------------------------------------------------- token / client resolution
+def sha(tok):
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()
+
+def resolve_token(tok):
+    """Return client name if the token maps to a live, unexpired assessment, else None."""
+    if not tok or len(tok) > 128 or not re.match(r"^[A-Za-z0-9_-]+$", tok):
+        return None
+    want = sha(tok)
+    path = os.path.join(GAP_DIR, "tokens.map")
+    try:
+        rows = open(path, encoding="utf-8").read().splitlines()
+    except OSError:
+        return None
+    now = int(time.time())
+    client = None
+    for ln in rows:                      # constant-time compare against every row (no early-out leak)
+        parts = ln.split("\t")
+        if len(parts) != 3:
+            continue
+        h, c, exp = parts
+        if hmac.compare_digest(h, want) and NAME_RE.match(c) and exp.isdigit() and now < int(exp):
+            client = c
+    return client
+
+def cdir(client):
+    return os.path.join(GAP_DIR, client)
+
+def meta_get(client, key):
+    try:
+        for ln in open(os.path.join(cdir(client), "meta"), encoding="utf-8"):
+            if ln.startswith(key + "="):
+                return ln.rstrip("\n").split("=", 1)[1]
+    except OSError:
+        pass
+    return ""
+
+def is_open(client):
+    return meta_get(client, "status") in ("issued", "active")
+
+# ----------------------------------------------------------------- per-client answer store
+def _clean(v):
+    v = v.replace("\x00", "").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return v[:MAX_FIELD].strip()
+
+def ans_path(client, target):
+    e8 = os.path.join(cdir(client), "e8")
+    if target == "business":
+        return os.path.join(e8, "business.ans")
+    m = re.match(r"^device:([A-Za-z0-9_-]{1,32})$", target)
+    if m and os.path.exists(os.path.join(e8, "devices", m.group(1) + ".os")):
+        return os.path.join(e8, "devices", m.group(1) + ".ans")
+    return None
+
+def get_answers(client, target):
+    p = ans_path(client, target)
+    out = {}
+    if p:
+        try:
+            for ln in open(p, encoding="utf-8"):
+                if "=" in ln:
+                    k, v = ln.rstrip("\n").split("=", 1)
+                    out[k] = v
+        except OSError:
+            pass
+    return out
+
+def set_answer(client, target, qid, value):
+    p = ans_path(client, target)
+    if not p or not QID_RE.match(qid) or value not in ANSWERS + ("clear",):
+        return False
+    cur = get_answers(client, target)
+    if value == "clear":
+        cur.pop(qid, None)
+    else:
+        cur[qid] = value
+    cur["_updated"] = time.strftime("%Y-%m-%d %H:%M")
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for k, v in cur.items():
+            f.write("%s=%s\n" % (k, v))
+    os.replace(tmp, p)
+    return True
+
+def set_profile(client, key, value):
+    if key not in ("name", "contact"):
+        return
+    p = os.path.join(cdir(client), "e8", "profile")
+    lines = []
+    try:
+        lines = [l for l in open(p, encoding="utf-8").read().splitlines()
+                 if not l.startswith(key + "=")]
+    except OSError:
+        pass
+    lines.append("%s=%s" % (key, _clean(value)))
+    tmp = p + ".tmp"
+    open(tmp, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    os.replace(tmp, p)
+
+def profile_get(client, key):
+    try:
+        for ln in open(os.path.join(cdir(client), "e8", "profile"), encoding="utf-8"):
+            if ln.startswith(key + "="):
+                return ln.rstrip("\n").split("=", 1)[1]
+    except OSError:
+        pass
+    return ""
+
+def list_devices(client):
+    d = os.path.join(cdir(client), "e8", "devices")
+    out = []
+    try:
+        for fn in sorted(os.listdir(d)):
+            if fn.endswith(".os"):
+                nm = fn[:-3]
+                out.append((nm, open(os.path.join(d, fn), encoding="utf-8").read().strip()))
+    except OSError:
+        pass
+    return out
+
+def add_device(client, name, osname):
+    if not NAME_RE.match(name) or osname not in OSES:
+        return False
+    d = os.path.join(cdir(client), "e8", "devices")
+    os.makedirs(d, exist_ok=True)
+    if len(list_devices(client)) >= 30 and not os.path.exists(os.path.join(d, name + ".os")):
+        return False
+    open(os.path.join(d, name + ".os"), "w", encoding="utf-8").write(osname + "\n")
+    return True
+
+def remove_device(client, name):
+    if not NAME_RE.match(name):
+        return
+    d = os.path.join(cdir(client), "e8", "devices")
+    for ext in (".os", ".ans"):
+        try:
+            os.unlink(os.path.join(d, name + ext))
+        except OSError:
+            pass
+
+def has_evidence(client, target, qid):
+    tgt = target.replace(":", "_")
+    return os.path.exists(os.path.join(cdir(client), "evidence", "%s__%s.png" % (tgt, qid)))
+
+def spool(client, marker, data=""):
+    d = os.path.join(cdir(client), "spool")
+    try:
+        os.makedirs(d, exist_ok=True)
+        tmp = os.path.join(d, marker + ".tmp")
+        open(tmp, "w", encoding="utf-8").write(data)
+        os.replace(tmp, os.path.join(d, marker))
+    except OSError:
+        pass
+    try:                                   # poke the root-side reaper's watch file (systemd .path)
+        with open(os.path.join(GAP_DIR, ".wake"), "w", encoding="utf-8") as w:
+            w.write(str(time.time()))
+    except OSError:
+        pass
+
+# ----------------------------------------------------------------- session / CSRF
+def session_csrf(client):
+    p = os.path.join(cdir(client), "spool", "session")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    try:
+        for ln in open(p, encoding="utf-8"):
+            if ln.startswith("csrf="):
+                return ln.rstrip("\n").split("=", 1)[1]
+    except OSError:
+        pass
+    tok = secrets.token_urlsafe(32)
+    try:
+        open(p, "w", encoding="utf-8").write("csrf=%s\ncreated=%d\n" % (tok, int(time.time())))
+    except OSError:
+        pass
+    return tok
+
+# ----------------------------------------------------------------- rate limiting (per token + IP)
+_RL_LOCK = threading.Lock()
+_RL = {}
+def rate_ok(key, limit=60, window=60):
+    now = time.time()
+    with _RL_LOCK:
+        q = _RL.setdefault(key, [])
+        while q and q[0] < now - window:
+            q.pop(0)
+        if len(q) >= limit:
+            return False
+        q.append(now)
+        if len(_RL) > 4096:                      # bound memory
+            for k in list(_RL)[:1024]:
+                _RL.pop(k, None)
+    return True
+
+# ----------------------------------------------------------------- HTML rendering
+CSS = """
+*{box-sizing:border-box}body{font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;
+color:#1b2430;margin:0;background:#f4f6f8}main{max-width:640px;margin:0 auto;padding:16px}
+header{background:#12324f;color:#fff;padding:18px 16px}header h1{margin:0;font-size:19px}
+header p{margin:4px 0 0;font-size:13px;opacity:.85}
+.card{background:#fff;border:1px solid #d9dee5;border-radius:12px;padding:16px;margin:14px 0}
+.q{padding:12px 0;border-bottom:1px solid #eef1f4}.q:last-child{border-bottom:0}
+.q p{margin:0 0 8px;font-weight:600}.hint{font-weight:400;color:#5b6675;font-size:14px;margin:6px 0 0}
+.opts{display:flex;flex-wrap:wrap;gap:8px}
+.opts label{flex:1;min-width:46%;border:1px solid #cdd4dc;border-radius:9px;padding:10px;text-align:center;cursor:pointer;font-size:15px}
+.opts input{position:absolute;opacity:0}
+.opts input:checked+span{font-weight:700}
+.opts label:has(input:checked){border-color:#12324f;background:#e8eef5}
+h2{font-size:16px;border-bottom:2px solid #12324f;padding-bottom:6px;margin:22px 0 8px}
+input[type=text],select{width:100%;padding:10px;border:1px solid #cdd4dc;border-radius:9px;font-size:15px}
+button{background:#12324f;color:#fff;border:0;border-radius:9px;padding:12px 16px;font-size:16px;cursor:pointer}
+button.sec{background:#fff;color:#12324f;border:1px solid #12324f}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.note{font-size:13px;color:#5b6675}.ok{color:#17663a}.warn{color:#9b1c1c}
+.ev{font-size:13px;color:#5b6675;margin-top:6px}
+footer{text-align:center;color:#5b6675;font-size:12px;padding:20px}
+"""
+
+def page(title, body):
+    return ("<!doctype html><html lang=en-AU><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>%s</title><style>%s</style></head><body>%s"
+            "<footer>SecBox gap assessment &middot; your answers stay on your assessor's "
+            "gateway</footer></body></html>" % (html.escape(title), CSS, body))
+
+def esc(s):
+    return html.escape(s or "", quote=True)
+
+def opt_block(target, item, chosen):
+    labels = [("yes", "Yes"), ("no", "No"), ("unsure", "Not sure"), ("na", "N/A")]
+    name = "%s__%s" % (target, item["id"])
+    opts = "".join(
+        "<label><input type=radio name=%s value=%s%s><span>%s</span></label>"
+        % (esc(name), v, " checked" if chosen == v else "", t) for v, t in labels)
+    ev = ""
+    if target != "business":
+        ev = ("<div class=ev>Optional: <a href='#up'>attach a screenshot as proof</a>%s</div>"
+              % (" &middot; <span class=ok>screenshot attached</span>"
+                 if False else ""))
+    return ("<div class=q><p>%s</p><div class=opts>%s</div>"
+            "<p class=hint>%s</p></div>" % (esc(item["q"]), opts, esc(item["fix"])))
+
+def closed_page(msg):
+    return page("Assessment link", "<header><h1>Essential Eight gap assessment</h1></header>"
+                "<main><div class=card><p>%s</p></div></main>" % esc(msg))
+
+# ----------------------------------------------------------------- form page
+def render_form(client, flash=""):
+    bizname = profile_get(client, "name")
+    contact = profile_get(client, "contact")
+    csrf = session_csrf(client)
+    ba = get_answers(client, "business")
+    devs = list_devices(client)
+
+    parts = ["<header><h1>Essential Eight gap assessment</h1>"
+             "<p>Answer honestly. You can stop and come back using the same link. "
+             "When you are finished, press <b>Submit</b> and your assessor takes it from there.</p></header><main>"]
+    if flash:
+        parts.append("<div class=card><p class=ok>%s</p></div>" % esc(flash))
+
+    f = ["<form method=post action=/save accept-charset=utf-8>",
+         "<input type=hidden name=csrf value=%s>" % esc(csrf)]
+
+    f.append("<div class=card><h2>Your business</h2>"
+             "<p class=note>So the report is addressed correctly.</p>"
+             "<p><label>Business name<br><input type=text name=biz_name maxlength=120 value='%s'></label></p>"
+             "<p><label>Your name &amp; email (optional)<br><input type=text name=biz_contact maxlength=160 value='%s'></label></p>"
+             "</div>" % (esc(bizname), esc(contact)))
+
+    f.append("<div class=card><h2>About the business</h2>")
+    for it in BIZ_Q:
+        f.append(opt_block("business", it, ba.get(it["id"], "")))
+    f.append("</div>")
+
+    f.append("<div class=card><h2>Your devices</h2><p class=note>Add each computer or phone used "
+             "for work, then answer the questions for it.</p>")
+    for nm, osn in devs:
+        da = get_answers(client, "device:%s" % nm)
+        f.append("<div class=row><b>%s</b> <span class=note>(%s)</span>"
+                 "<button class=sec name=act value='rmdev_%s'>Remove</button></div>"
+                 % (esc(nm), esc(osn), esc(nm)))
+        for it in dev_q_for(osn):
+            f.append(opt_block("device:%s" % nm, it, da.get(it["id"], "")))
+    if len(devs) < 30:
+        f.append("<div class=row style='margin-top:10px'>"
+                 "<input type=text name=newdev_name placeholder='Device name (e.g. Reception-PC)' maxlength=32 style='flex:2'>"
+                 "<select name=newdev_os style='flex:1'>"
+                 "<option value=''>Type…</option>"
+                 "<option value=windows>Windows PC</option><option value=macos>Mac</option>"
+                 "<option value=linux>Linux PC</option><option value=ios>iPhone/iPad</option>"
+                 "<option value=android>Android</option></select>"
+                 "<button class=sec name=act value=adddev>Add device</button></div>")
+    f.append("</div>")
+
+    f.append("<div class=card><div class=row>"
+             "<button name=act value=save>Save progress</button>"
+             "<button name=act value=submit>Submit to my assessor</button></div>"
+             "<p class=note>Submit locks your answers and tells your assessor. The link then closes.</p></div>")
+    f.append("</form>")
+
+    # evidence upload (separate multipart form)
+    f.append("<div class=card id=up><h2>Attach a screenshot (optional)</h2>"
+             "<p class=note>You can attach a screenshot as proof for one question "
+             "(PNG or JPEG, up to 3 MB). Your assessor reviews it. Images are re-saved to strip "
+             "hidden data.</p>"
+             "<form method=post action=/upload enctype=multipart/form-data>"
+             "<input type=hidden name=csrf value=%s>"
+             "<p><select name=qtarget>" % esc(csrf))
+    for nm, osn in devs:
+        for it in dev_q_for(osn):
+            tag = "device:%s|%s" % (nm, it["id"])
+            attached = " ✓ attached" if has_evidence(client, "device:%s" % nm, it["id"]) else ""
+            f.append("<option value='%s'>%s — %s%s</option>"
+                     % (esc(tag), esc(nm), esc(it["q"][:60]), attached))
+    f.append("</select></p><p class=row><input type=file name=shot accept='image/png,image/jpeg'>"
+             "<button class=sec>Upload screenshot</button></p></form></div>")
+
+    parts.append("".join(f))
+    parts.append("</main>")
+    return page("Gap assessment — %s" % (bizname or "your business"), "".join(parts))
+
+# ----------------------------------------------------------------- multipart (minimal, one file)
+def parse_multipart(body, boundary):
+    fields, fobj = {}, None
+    sep = b"--" + boundary
+    for part in body.split(sep):
+        if not part or part in (b"--\r\n", b"--", b"\r\n"):
+            continue
+        if b"\r\n\r\n" not in part:
+            continue
+        head, data = part.split(b"\r\n\r\n", 1)
+        data = data[:-2] if data.endswith(b"\r\n") else data
+        htxt = head.decode("latin-1", "replace")
+        m = re.search(r'name="([^"]*)"', htxt)
+        if not m:
+            continue
+        nm = m.group(1)
+        if 'filename="' in htxt:
+            fobj = (nm, data)
+        else:
+            fields[nm] = data.decode("utf-8", "replace")
+    return fields, fobj
+
+# ----------------------------------------------------------------- request handler
+class Handler(BaseHTTPRequestHandler):
+    server_version = "SecBox"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):          # no request logging (privacy) — systemd sees start/stop only
+        pass
+    def address_string(self):           # never reverse-resolve clients
+        return self.client_address[0]
+
+    def _send(self, code, html_body="", headers=None, ctype="text/html; charset=utf-8"):
+        data = html_body.encode("utf-8") if isinstance(html_body, str) else html_body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        if headers:
+            for k, v in headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _cookie_token(self):
+        c = self.headers.get("Cookie", "")
+        m = re.search(r"(?:^|;\s*)sbtok=([A-Za-z0-9_-]+)", c)
+        return m.group(1) if m else None
+
+    def _client(self, qs):
+        tok = (qs.get("t", [None])[0]) or self._cookie_token()
+        return tok, resolve_token(tok)
+
+    def _bad_origin(self):
+        # CSRF defence in depth: POST Origin/Referer host must be our bind:port
+        o = self.headers.get("Origin") or self.headers.get("Referer") or ""
+        if not o:
+            return False                # some mobile browsers omit it on same-origin POST
+        try:
+            h = urlparse(o).netloc
+        except Exception:
+            return True
+        return h not in ("%s:%d" % (BIND, PORT), BIND)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        qs = parse_qs(u.query)
+        tok, client = self._client(qs)
+        if u.path != "/":
+            return self._send(404, closed_page("Not found."))
+        if not client:
+            return self._send(200, closed_page("This assessment link is invalid or has expired. "
+                                               "Please contact your assessor for a new one."))
+        if not rate_ok("g:" + client):
+            return self._send(429, closed_page("Too many requests — please wait a moment."))
+        if not is_open(client):
+            return self._send(200, closed_page("This assessment has been submitted. Thank you — "
+                                               "your assessor will be in touch."))
+        spool(client, "first-seen", str(int(time.time())))     # root alerts on first contact
+        self._send(200, render_form(client), headers={
+            "Set-Cookie": "sbtok=%s; HttpOnly; SameSite=Strict; Path=/" % tok})
+
+    def _read_body(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        if n <= 0 or n > MAX_BODY:
+            return None
+        data, left = b"", n
+        while left > 0:
+            chunk = self.rfile.read(min(left, 65536))
+            if not chunk:
+                break
+            data += chunk
+            left -= len(chunk)
+        return data if len(data) == n else None
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        qs = parse_qs(u.query)
+        tok, client = self._client(qs)
+        if not client:
+            return self._send(403, closed_page("This link is invalid or has expired."))
+        if not is_open(client):
+            return self._send(403, closed_page("This assessment is closed."))
+        if self._bad_origin():
+            return self._send(403, closed_page("Request blocked."))
+        body = self._read_body()
+        if body is None:
+            return self._send(413, closed_page("That request was too large."))
+        ctype = self.headers.get("Content-Type", "")
+
+        if u.path == "/upload":
+            return self._handle_upload(client, body, ctype)
+        if u.path != "/save":
+            return self._send(404, closed_page("Not found."))
+        if not rate_ok("p:" + client):
+            return self._send(429, closed_page("Too many requests — please wait a moment."))
+
+        fields = {}
+        for k, v in parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True).items():
+            fields[k] = v[-1]
+        if not hmac.compare_digest(fields.get("csrf", ""), session_csrf(client)):
+            return self._send(403, closed_page("Your session expired. Reopen your link and try again."))
+
+        if "biz_name" in fields:
+            set_profile(client, "name", fields["biz_name"])
+        if "biz_contact" in fields:
+            set_profile(client, "contact", fields["biz_contact"])
+        for k, v in fields.items():
+            if "__" in k and v in ANSWERS:
+                target, qid = k.split("__", 1)
+                if target == "business" or target.startswith("device:"):
+                    set_answer(client, target, qid, v)
+
+        act = fields.get("act", "save")
+        flash = "Saved. You can come back any time with the same link."
+        if act == "adddev":
+            if add_device(client, fields.get("newdev_name", ""), fields.get("newdev_os", "")):
+                flash = "Device added."
+            else:
+                flash = "Could not add that device — check the name and type."
+        elif act.startswith("rmdev_"):
+            remove_device(client, act[6:])
+            flash = "Device removed."
+        elif act == "submit":
+            spool(client, "submitted", str(int(time.time())))
+            return self._send(200, closed_page("Thank you — your answers have been submitted to your "
+                                               "assessor. This link is now closed."))
+        self._send(303, "", headers={"Location": "/"})
+
+    def _handle_upload(self, client, body, ctype):
+        if not rate_ok("u:" + client, limit=10):
+            return self._send(429, closed_page("Too many uploads — please wait a moment."))
+        m = re.search(r"boundary=([^;]+)", ctype)
+        if "multipart/form-data" not in ctype or not m:
+            return self._send(400, closed_page("Bad upload."))
+        boundary = m.group(1).strip('"').encode("latin-1")
+        fields, fobj = parse_multipart(body, boundary)
+        if not hmac.compare_digest(fields.get("csrf", ""), session_csrf(client)):
+            return self._send(403, closed_page("Your session expired. Reopen your link and try again."))
+        if not fobj:
+            return self._send(400, closed_page("No image was selected."))
+        _, data = fobj
+        if len(data) == 0 or len(data) > MAX_IMG:
+            return self._send(413, closed_page("Image must be a PNG or JPEG up to 3 MB."))
+        # magic-byte sniff only (bytes are NOT decoded here; root re-encodes them safely)
+        is_png = data[:8] == b"\x89PNG\r\n\x1a\n"
+        is_jpg = data[:3] == b"\xff\xd8\xff"
+        if not (is_png or is_jpg):
+            return self._send(415, closed_page("That file is not a PNG or JPEG image."))
+        tgt = fields.get("qtarget", "")
+        mt = re.match(r"^(device:[A-Za-z0-9_-]{1,32})\|([a-z0-9_]{1,40})$", tgt)
+        if not mt or not ans_path(client, mt.group(1)):
+            return self._send(400, closed_page("Pick a question for the screenshot."))
+        inc = os.path.join(cdir(client), "incoming")
+        try:
+            os.makedirs(inc, exist_ok=True)
+            safe = "%s__%s" % (mt.group(1).replace(":", "_"), mt.group(2))
+            ext = "png" if is_png else "jpg"
+            raw = os.path.join(inc, "%s.%s" % (safe, ext))
+            with open(raw, "wb") as fh:
+                fh.write(data)
+            spool(client, "upload-%s" % secrets.token_hex(4), "%s %s" % (safe, ext))
+        except OSError:
+            return self._send(500, closed_page("Could not save the image. Please try again."))
+        self._send(303, "", headers={"Location": "/#up"})
+
+# ----------------------------------------------------------------- bootstrap
+def main():
+    if not os.path.isdir(GAP_DIR):
+        sys.stderr.write("gap dir %s missing\n" % GAP_DIR)
+        sys.exit(1)
+    httpd = ThreadingHTTPServer((BIND, PORT), Handler)
+    httpd.daemon_threads = True
+    httpd.timeout = 30
+    signal.signal(signal.SIGTERM, lambda *a: (httpd.shutdown(), sys.exit(0)))
+    sys.stderr.write("secbox-gapform listening on %s:%d\n" % (BIND, PORT))
+    httpd.serve_forever()
+
+if __name__ == "__main__":
+    main()

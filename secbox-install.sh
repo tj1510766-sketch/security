@@ -38,13 +38,20 @@ AUTO_QUARANTINE="${AUTO_QUARANTINE:-no}"    # yes = cut a device off automatical
 DOH_BLOCK="${DOH_BLOCK:-yes}"          # stop apps bypassing SecBox with their own encrypted DNS
 DNS_LOGGING="${DNS_LOGGING:-yes}"      # record which services each device contacts (for reports)
 DATA_RETENTION_DAYS="${DATA_RETENTION_DAYS:-1}"  # days of per-device activity logs to keep, then auto-delete
+GAP_PORT="${GAP_PORT:-8695}"           # gap-assessment form port (VPN-only)
+GAP_VALID_DAYS="${GAP_VALID_DAYS:-14}" # how long a client gap-assessment link works
+GAP_RETENTION_DAYS="${GAP_RETENTION_DAYS:-90}"  # delete a client's answers this long after their report
+GAP_ASSESSOR_NAME="${GAP_ASSESSOR_NAME:-}"       # your name on the report
+GAP_ASSESSOR_QUALS="${GAP_ASSESSOR_QUALS:-}"     # your qualifications on the report
+GAP_ASSESSOR_BUSINESS="${GAP_ASSESSOR_BUSINESS:-}"  # your business name on the report
+GAP_ASSESSOR_CONTACT="${GAP_ASSESSOR_CONTACT:-}"    # your contact details on the report
 BLOCKLIST_EXTRA="${BLOCKLIST_EXTRA:-}" # extra blocklist URLs (space-separated)
 MODULE_LOCK="${MODULE_LOCK:-auto}"     # yes = lock kernel module loading after boot (blocks rootkit modules)
 SMTP_BLOCK="${SMTP_BLOCK:-auto}"       # yes = VPN devices cannot send mail directly on port 25 (anti-spam)
 LOCK_CLOUD_USERS="${LOCK_CLOUD_USERS:-yes}"  # yes = disable unused default cloud logins (linuxuser/ubuntu)
 # =============================================================================
 
-SECBOX_VERSION="1.3.0"
+SECBOX_VERSION="1.4.0"
 WG_NET4_PREFIX="10.66.66"
 WG_NET6_PREFIX="fd42:42:42::"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
@@ -112,7 +119,7 @@ apt-get "${APT_OPTS[@]}" install --no-install-recommends \
   fail2ban python3-systemd aide aide-common auditd apparmor apparmor-utils chrony \
   unattended-upgrades needrestart lynis curl ca-certificates gnupg openssl \
   libpam-tmpdir apt-show-versions whiptail jq conntrack debsums libpam-google-authenticator distro-info \
-  ssh-audit python3-apt
+  ssh-audit python3-apt weasyprint python3-pil
 if [[ $IPS_MODE != off ]]; then
   if apt-get "${APT_OPTS[@]}" install --no-install-recommends suricata; then
     command -v suricata-update >/dev/null || apt-get "${APT_OPTS[@]}" install --no-install-recommends suricata-update \
@@ -226,6 +233,8 @@ load_env() {
   : "${CT_LIMIT_PER_DEVICE:=4096}" "${MODULE_LOCK:=no}" "${SMTP_BLOCK:=yes}" "${SSH_MFA:=no}" "${REBOOT_TIME:=17:30}"
   : "${RESEND_TO:=}" "${RESEND_FROM:=onboarding@resend.dev}" "${RESEND_API:=https://api.resend.com/emails}"
   : "${DATA_RETENTION_DAYS:=1}" "${BACKUP_EMAIL:=yes}"
+  : "${GAP_PORT:=8695}" "${GAP_VALID_DAYS:=14}" "${GAP_RETENTION_DAYS:=90}"
+  : "${GAP_ASSESSOR_NAME:=}" "${GAP_ASSESSOR_QUALS:=}" "${GAP_ASSESSOR_BUSINESS:=}" "${GAP_ASSESSOR_CONTACT:=}"
   SERVICES=("${CORE_SERVICES[@]}")
   [[ $IPS_MODE != off ]] && SERVICES+=(secbox-ips)
   return 0
@@ -286,10 +295,10 @@ next_free_octet() {
   local used o
   used=$(grep -hoE "^Address = ${WG_NET4_PREFIX//./\\.}\.[0-9]+" "$CLIENT_DIR"/*.conf 2>/dev/null \
          | awk -F. '{print $NF}' || true)
-  for o in $(seq 2 254); do
+  for o in $(seq 2 239); do
     grep -qx "$o" <<<"$used" || { echo "$o"; return 0; }
   done
-  die "no free VPN addresses left (253 devices max)"
+  die "no free VPN addresses left (238 devices max; .240-.254 reserved for gap assessments)"
 }
 
 human_age() { # seconds -> "5m ago"
@@ -668,6 +677,7 @@ cmd_doh_refresh() {
 
 render_firewall() {
   local ssh_rules="" iso_rule="" q4="" q6="" d ip doh_rules="" ips_chain=""
+  local GAP4 GAP6; GAP4=$(gap_set_elems 4 2>/dev/null); GAP6=$(gap_set_elems 6 2>/dev/null)
   for d in ${QUARANTINE//,/ }; do
     ip=$(dev_ip4 "$d"); [[ -n $ip ]] && q4+="${q4:+, }$ip"
     ip=$(dev_ip6 "$d"); [[ -n $ip ]] && q6+="${q6:+, }$ip"
@@ -743,6 +753,15 @@ table inet secbox {
     elements = { $(doh_set_elems 6) }
   }
 
+  set gap4 {
+    type ipv4_addr;${GAP4:+
+    elements = { $GAP4 \}}
+  }
+  set gap6 {
+    type ipv6_addr;${GAP6:+
+    elements = { $GAP6 \}}
+  }
+
   set private4 {
     type ipv4_addr; flags interval;
     elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24,
@@ -755,6 +774,13 @@ table inet secbox {
     ct state invalid drop
     ct state established,related accept
     iif "lo" accept
+
+    # Gap-assessment clients: may reach ONLY the assessment form on the gateway's VPN address.
+    # No DNS, no SSH, no other service. Everything else from them is dropped here.
+    iifname "wg0" ip saddr @gap4 ip daddr ${WG_NET4_PREFIX}.1 tcp dport ${GAP_PORT:-8695} accept
+    iifname "wg0" ip6 saddr @gap6 ip6 daddr ${WG_NET6_PREFIX}1 tcp dport ${GAP_PORT:-8695} accept
+    iifname "wg0" ip saddr @gap4 drop
+    iifname "wg0" ip6 saddr @gap6 drop
 
     # essential ICMP only, ping rate-limited
     meta l4proto icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
@@ -795,6 +821,12 @@ ${ssh_rules}
     ct state invalid drop
     ct state established,related accept
 
+    # Gap-assessment clients are form-only: never routed to the internet or to other devices.
+    iifname "wg0" ip saddr @gap4 drop
+    iifname "wg0" ip6 saddr @gap6 drop
+    oifname "wg0" ip daddr @gap4 drop
+    oifname "wg0" ip6 daddr @gap6 drop
+
     # Force every device to use SecBox's filtered DNS (stops leaks and bypass)
     iifname "wg0" meta l4proto { tcp, udp } th dport { 53, 853 } drop
 ${doh_rules}
@@ -833,6 +865,759 @@ ${ips_chain}
   }
 }
 EOF
+}
+
+# ============================================================================= gap assessment
+# Paid Essential Eight "gap assessment": a client scans a time-limited, network-isolated
+# WireGuard profile, fills in the form on their phone (secbox-gapform), and the admin reviews,
+# marks evidence levels, and issues a signed, versioned report. Reuses secbox-e8 per client
+# (SECBOX_E8_DIR) for the question bank, scoring and the ML1 traceability map.
+GAP_DIR="${SECBOX_GAP_DIR:-/var/lib/secbox-gap}"
+GAP_ETC="$ETC_DIR/gap"
+GAP_SIGN_KEY="$GAP_ETC/report-sign.key"
+GAP_SIGN_PUB="$GAP_ETC/report-sign.pub"
+GAP_SHARE="${SECBOX_GAP_SHARE:-/usr/local/share/secbox}"
+E8BIN="${SECBOX_E8_BIN:-/usr/local/sbin/secbox-e8}"
+GAP_USER="secbox-gap"
+
+gap_valid_name() { [[ ${1:-} =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "client name: 1-32 letters, numbers, - or _"; }
+gap_cdir()  { echo "$GAP_DIR/$1"; }
+gap_e8()    { local c=$1; shift; SECBOX_E8_DIR="$GAP_DIR/$c/e8" "$E8BIN" "$@"; }
+
+gap_meta_get() { awk -F= -v k="$2" '$1==k{sub(/^[^=]*=/,"");v=$0} END{print v}' "$GAP_DIR/$1/meta" 2>/dev/null || true; }
+gap_meta_set() { # client key value
+  local d="$GAP_DIR/$1" tmp; tmp=$(mktemp)
+  grep -v "^$2=" "$d/meta" >"$tmp" 2>/dev/null || true
+  printf '%s=%s\n' "$2" "$3" >>"$tmp"; mv "$tmp" "$d/meta"; chmod 640 "$d/meta"; chown root:"$GAP_USER" "$d/meta" 2>/dev/null || true
+}
+
+gap_sign_setup() {   # dedicated report-signing key, separate from every other key, root-only
+  install -d -m 700 "$GAP_ETC"
+  if [[ ! -s $GAP_SIGN_KEY ]]; then
+    openssl genpkey -algorithm ed25519 -out "$GAP_SIGN_KEY" >/dev/null 2>&1 || die "could not create signing key"
+    chmod 600 "$GAP_SIGN_KEY"
+    openssl pkey -in "$GAP_SIGN_KEY" -pubout -out "$GAP_SIGN_PUB" 2>/dev/null
+    chmod 644 "$GAP_SIGN_PUB"
+    logger -t secbox "gap: report-signing key created" || true
+  fi
+}
+gap_key_fpr() { openssl pkey -in "$GAP_SIGN_PUB" -pubin -outform DER 2>/dev/null | sha256sum | cut -c1-64; }
+
+gap_tokens_rebuild() {   # index: token_hash <TAB> client <TAB> expiry_epoch  (root-owned, group-readable)
+  local tmp c; tmp=$(mktemp)
+  for c in "$GAP_DIR"/*/; do
+    [[ -f $c/meta ]] || continue
+    c=$(basename "$c")
+    local th exp st; th=$(gap_meta_get "$c" token_hash); exp=$(gap_meta_get "$c" expiry); st=$(gap_meta_get "$c" status)
+    [[ -n $th && -n $exp && ( $st == issued || $st == active ) ]] && printf '%s\t%s\t%s\n' "$th" "$c" "$exp" >>"$tmp"
+  done
+  install -m 640 -o root -g "$GAP_USER" "$tmp" "$GAP_DIR/tokens.map" 2>/dev/null || install -m 640 "$tmp" "$GAP_DIR/tokens.map"
+  rm -f "$tmp"
+}
+
+# gap WireGuard peers live in octets 240-254, kept OUT of CLIENT_DIR so the rest of SecBox
+# (traffic, quarantine, reports) never treats a client being assessed as a managed device.
+gap_free_octet() {
+  local used o
+  used=$(grep -oE '^# BEGIN_PEER gap-[^ ]+' "$WG_CONF" 2>/dev/null | sed 's/.*gap-//' | while read -r n; do
+           peer_field "gap-$n" AllowedIPs | grep -oE "${WG_NET4_PREFIX//./\\.}\.[0-9]+" | awk -F. '{print $NF}'; done)
+  for o in $(seq 240 254); do grep -qx "$o" <<<"$used" || { echo "$o"; return 0; }; done
+  die "no free gap-assessment addresses (15 concurrent max; finalise or delete an old one)"
+}
+gap_peer_add() { # client -> adds wg peer gap-<client>, returns octet via stdout
+  local c=$1 oct priv pub psk server_pub
+  oct=$(gap_free_octet)
+  priv=$(wg genkey); pub=$(wg pubkey <<<"$priv"); psk=$(wg genpsk); server_pub=$(<"$WG_DIR/server.pub")
+  cat >>"$WG_CONF" <<EOF
+
+# BEGIN_PEER gap-$c
+[Peer]
+PublicKey = $pub
+PresharedKey = $psk
+AllowedIPs = ${WG_NET4_PREFIX}.${oct}/32, ${WG_NET6_PREFIX}${oct}/128
+# END_PEER gap-$c
+EOF
+  cat >"$GAP_DIR/$c/wg.conf" <<EOF
+# SecBox gap-assessment profile for client '$c' (time-limited, form-only access)
+[Interface]
+PrivateKey = $priv
+Address = ${WG_NET4_PREFIX}.${oct}/32, ${WG_NET6_PREFIX}${oct}/128
+
+[Peer]
+PublicKey = $server_pub
+PresharedKey = $psk
+Endpoint = ${SERVER_ENDPOINT}:${WG_PORT}
+AllowedIPs = ${WG_NET4_PREFIX}.1/32, ${WG_NET6_PREFIX}1/128
+PersistentKeepalive = 25
+EOF
+  chmod 600 "$GAP_DIR/$c/wg.conf"
+  wg_reload
+  echo "$oct"
+}
+gap_peer_remove() { # client
+  local c=$1
+  grep -qx "# BEGIN_PEER gap-$c" "$WG_CONF" 2>/dev/null || return 0
+  sed -i "/^# BEGIN_PEER gap-${c}\$/,/^# END_PEER gap-${c}\$/d" "$WG_CONF"
+  cat -s "$WG_CONF" >"$WG_CONF.tmp" && cat "$WG_CONF.tmp" >"$WG_CONF" && rm -f "$WG_CONF.tmp"
+  wg_reload
+}
+gap_set_elems() { # 4|6 -> AllowedIPs of all live gap peers (for the nft isolation set)
+  local v=$1 n out="" ip
+  while read -r n; do
+    [[ -n $n ]] || continue
+    if [[ $v == 4 ]]; then ip=$(peer_field "gap-$n" AllowedIPs | grep -oE "${WG_NET4_PREFIX//./\\.}\.[0-9]+" | head -1)
+    else ip=$(peer_field "gap-$n" AllowedIPs | grep -oE "${WG_NET6_PREFIX}[0-9a-f]+" | head -1); fi
+    [[ -n $ip ]] && out+="${out:+, }$ip"
+  done < <(grep -oE '^# BEGIN_PEER gap-[^ ]+' "$WG_CONF" 2>/dev/null | sed 's/.*gap-//')
+  echo "$out"
+}
+
+gap_mark_paid() { # client source ref   (single chokepoint; a future Stripe reconciler calls this)
+  gap_meta_set "$1" paid yes; gap_meta_set "$1" pay_source "$2"; gap_meta_set "$1" pay_ref "$3"
+  gap_meta_set "$1" paid_at "$(date -u '+%F %T UTC')"
+}
+
+gap_link() { # client -> the form URL with its per-client token
+  local c=$1 tok; tok=$(cat "$GAP_DIR/$c/.token" 2>/dev/null || true)
+  [[ -n $tok ]] || return 1
+  echo "http://${WG_NET4_PREFIX}.1:${GAP_PORT:-8695}/?t=${tok}"
+}
+
+cmd_gap() {
+  need_root gap; load_env
+  : "${GAP_PORT:=8695}" "${GAP_VALID_DAYS:=14}" "${GAP_RETENTION_DAYS:=90}"
+  install -d -m 750 -o root -g "$GAP_USER" "$GAP_DIR" 2>/dev/null || install -d -m 750 "$GAP_DIR"
+  local sub=${1:-list}; shift || true
+  case $sub in
+    add)        gap_add "$@" ;;
+    mark-paid)  gap_cmd_markpaid "$@" ;;
+    qr)         gap_qr "$@" ;;
+    list)       gap_list ;;
+    review)     gap_review "$@" ;;
+    mark)       gap_mark "$@" ;;
+    adjust)     gap_adjust "$@" ;;
+    notes)      gap_notes "$@" ;;
+    ingest)     gap_ingest "${1:-}" ;;
+    reap)       gap_reap ;;
+    report)     gap_report_cmd "$@" ;;
+    finalise|finalize) gap_finalise "$@" ;;
+    send)       gap_send "$@" ;;
+    verify)     gap_verify "$@" ;;
+    delete)     gap_delete "$@" ;;
+    keep)       gap_valid_name "${1:-}"; [[ -d $GAP_DIR/${1:-} ]] || die "no client '${1:-}'"; gap_meta_set "$1" keep "${2:-yes}"; info "keep=${2:-yes} for '$1'" ;;
+    help|"")    gap_help ;;
+    *)          die "unknown: secbox gap $sub  (see: secbox gap help)" ;;
+  esac
+}
+
+gap_add() {
+  local client="" invoice="" email="" valid="${GAP_VALID_DAYS}"
+  client=${1:-}; shift || true
+  while (( $# )); do case $1 in
+    --invoice) invoice=${2:-}; shift;;
+    --email)   email=${2:-}; shift;;
+    --valid-days) valid=${2:-}; shift;;
+    *) die "usage: secbox gap add <client> --invoice <n> --email <addr> [--valid-days N]";;
+  esac; shift; done
+  gap_valid_name "$client"
+  [[ -d $GAP_DIR/$client ]] && die "client '$client' already exists"
+  [[ $invoice =~ ^[A-Za-z0-9/_-]{1,40}$ ]] || die "invoice: 1-40 letters, numbers, / _ -"
+  [[ $email =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "a valid client email is required"
+  [[ $valid =~ ^[0-9]{1,3}$ ]] && (( valid>=1 && valid<=90 )) || die "--valid-days must be 1-90"
+  with_lock
+  gap_sign_setup
+  local d="$GAP_DIR/$client"
+  install -d -m 700 "$d" "$d/e8" "$d/e8/devices" "$d/evidence" "$d/incoming" "$d/spool" "$d/reports"
+  local tok th now exp
+  tok=$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | cut -c1-40)
+  th=$(printf '%s' "$tok" | sha256sum | cut -c1-64)
+  now=$(date -u +%s); exp=$(( now + valid*86400 ))
+  : >"$d/meta"
+  gap_meta_set "$client" status issued
+  gap_meta_set "$client" created "$(date -u '+%F %T UTC')"
+  gap_meta_set "$client" invoice "$invoice"
+  gap_meta_set "$client" email "$email"
+  gap_meta_set "$client" valid_days "$valid"
+  gap_meta_set "$client" expiry "$exp"
+  gap_meta_set "$client" token_hash "$th"
+  gap_mark_paid "$client" manual "invoice:$invoice"
+  printf '%s' "$tok" >"$d/.token"; chmod 600 "$d/.token"
+  printf 'name=%s\ncontact=\n' "$client" >"$d/e8/profile"
+  local oct; oct=$(gap_peer_add "$client")
+  gap_meta_set "$client" vpn_ip "${WG_NET4_PREFIX}.${oct}"
+  chown root:"$GAP_USER" "$d" 2>/dev/null || true; chmod 750 "$d"
+  chown -R "$GAP_USER":"$GAP_USER" "$d/e8" "$d/evidence" "$d/incoming" "$d/spool" 2>/dev/null || true
+  chown root:"$GAP_USER" "$d/meta" 2>/dev/null || true
+  gap_tokens_rebuild
+  cmd_firewall --quiet
+  logger -t secbox "gap: client '$client' created (invoice $invoice, ${valid}d)" || true
+  info "Gap-assessment client '$client' created (paid: invoice $invoice)."
+  echo
+  gap_qr "$client"
+}
+
+gap_cmd_markpaid() { # client --source X --ref Y   (manual reconciliation / future Stripe hook)
+  local c=${1:-}; shift || true; local src="manual" ref=""
+  while (( $# )); do case $1 in --source) src=${2:-}; shift;; --ref) ref=${2:-}; shift;; *) die "usage: gap mark-paid <client> [--source X] [--ref Y]";; esac; shift; done
+  gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  [[ $src =~ ^[A-Za-z0-9_-]{1,20}$ ]] || die "bad --source"; [[ $ref =~ ^[A-Za-z0-9/_:-]{0,60}$ ]] || die "bad --ref"
+  gap_mark_paid "$c" "$src" "$ref"; info "recorded payment for '$c' (source: $src)"
+}
+
+gap_qr() {
+  local c=${1:-}; gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  local link admin out; link=$(gap_link "$c") || die "no token for '$c'"
+  admin=$ADMIN_USER
+  out="/home/$admin/gap-${c}-instructions.html"
+  qrencode -o "/home/$admin/gap-${c}-qr.png" -s 8 "$link" 2>/dev/null && chown "$admin:$admin" "/home/$admin/gap-${c}-qr.png"
+  gap_instructions "$c" "$link" >"$out"; chown "$admin:$admin" "$out"; chmod 600 "$out"
+  echo "Client '$c' — valid until $(date -u -d "@$(gap_meta_get "$c" expiry)" '+%F' 2>/dev/null || true), VPN $(gap_meta_get "$c" vpn_ip)"
+  echo
+  echo "1) WIREGUARD PROFILE (scan in the WireGuard app):"
+  qrencode -t ansiutf8 <"$GAP_DIR/$c/wg.conf"
+  echo
+  echo "2) FORM LINK (open in a browser once connected to the VPN):"
+  echo "   $link"
+  echo
+  echo "Printable instruction sheet + QR PNG saved for the client:"
+  echo "   $out"
+  echo "   /home/$admin/gap-${c}-qr.png"
+}
+
+gap_instructions() { # client link -> printable sheet
+  local c=$1 link=$2
+  cat <<EOF
+<!doctype html><html lang=en-AU><head><meta charset=utf-8><title>Your Essential Eight gap assessment</title>
+<style>@page{size:A4;margin:18mm}body{font:11pt/1.5 system-ui,Arial,sans-serif;color:#1b2430;max-width:170mm;margin:0 auto}
+h1{font-size:18pt}ol{padding-left:6mm}li{margin:0 0 3mm}.box{border:1px solid #ccc;border-radius:3mm;padding:4mm;margin:4mm 0}
+code{background:#f3f5f7;padding:1mm 2mm;border-radius:2mm;word-break:break-all}</style></head><body>
+<h1>Your Essential Eight gap assessment</h1>
+<p>Thank you. This secure assessment runs on your assessor's own gateway — your answers are not sent to any third party.</p>
+<ol>
+<li>On your phone, install the free <b>WireGuard</b> app (App Store or Google Play).</li>
+<li>Open WireGuard, tap <b>+ &rarr; Scan from QR code</b>, and scan the <b>profile QR code</b> your assessor gave you. Turn the tunnel <b>on</b>.</li>
+<li>Open your phone's web browser and go to:<div class=box><code>$(printf '%s' "$link" | sed 's/&/\&amp;/g;s/</\&lt;/g')</code></div></li>
+<li>Answer the questions honestly. You can stop and reopen the same link any time; your progress is saved.</li>
+<li>Add each computer or phone used for work and answer its questions. You may attach a screenshot as proof for any item.</li>
+<li>When finished, press <b>Submit</b>. Your assessor is notified and prepares your report.</li>
+</ol>
+<div class=box><b>Privacy.</b> This link works only over the assessor's VPN and only reaches the assessment form — nothing else.
+It stops working as soon as you submit, or when it expires. Your answers stay on the assessor's gateway.</div>
+</body></html>
+EOF
+}
+
+gap_list() {
+  printf '%-16s %-10s %-10s %-12s %s\n' CLIENT STATUS INVOICE EXPIRES ANSWERED
+  local c st inv exp n
+  for c in "$GAP_DIR"/*/; do
+    [[ -f $c/meta ]] || continue; c=$(basename "$c")
+    st=$(gap_meta_get "$c" status); inv=$(gap_meta_get "$c" invoice); exp=$(gap_meta_get "$c" expiry)
+    n=$(cat "$GAP_DIR/$c/e8/business.ans" "$GAP_DIR/$c"/e8/devices/*.ans 2>/dev/null | grep -c '=' || true)
+    printf '%-16s %-10s %-10s %-12s %s\n' "$c" "${st:-?}" "${inv:-–}" \
+      "$(date -u -d "@${exp:-0}" '+%F' 2>/dev/null || echo '–')" "${n} answers"
+  done
+}
+
+gap_review() {
+  local c=${1:-}; gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  echo "=== Gap assessment review: $c ==="
+  echo "Status: $(gap_meta_get "$c" status)   Submitted: $(gap_meta_get "$c" submitted_at || echo '-')"
+  echo "Business: $(gap_e8 "$c" profile | sed -n 's/^name=//p')   Contact: $(gap_e8 "$c" profile | sed -n 's/^contact=//p')"
+  echo
+  echo "--- Business answers ---"; gap_show_target "$c" business
+  local d; for d in $(gap_e8 "$c" device list 2>/dev/null | awk '{print $1}'); do
+    echo "--- Device: $d ---"; gap_show_target "$c" "device:$d"
+  done
+  echo
+  echo "Assessor note: $(gap_meta_get "$c" assessor_note || echo '-')"
+  echo
+  echo "Mark evidence:   secbox gap mark $c <business|device:NAME> <qid> <verified|client-reported|not-assessed> [\"note\"]"
+  echo "Adjust an answer: secbox gap adjust $c <business|device:NAME> <qid> <yes|no|unsure|na>"
+}
+gap_show_target() { # client target
+  local c=$1 t=$2 ans id val lvl note att
+  while IFS='|' read -r scope strat w os id ftitle q fix; do
+    [[ -n $id ]] || continue
+    val=$(gap_e8 "$c" answers "$t" 2>/dev/null | awk -F= -v k="$id" '$1==k{print $2}')
+    [[ -n $val ]] || val="(unanswered)"
+    { read -r lvl note < <(gap_evidence_get "$c" "$t" "$id") || true; }
+    att=""; [[ -f $GAP_DIR/$c/evidence/${t/:/_}__${id}.png ]] && att=" [screenshot]"
+    printf '  %-14s %-11s %-14s %s%s\n' "$id" "$val" "${lvl:-client-reported}" "$q" "$att"
+    [[ -n $note ]] && printf '  %-14s   note: %s\n' "" "$note"
+  done < <(gap_questions_for "$c" "$t")
+}
+gap_questions_for() { # client target -> bank rows applicable
+  local c=$1 t=$2
+  if [[ $t == business ]]; then "$E8BIN" bank | awk -F'|' '$1=="business"'
+  else local dn=${t#device:} os; os=$(cat "$GAP_DIR/$c/e8/devices/$dn.os" 2>/dev/null)
+       "$E8BIN" bank | awk -F'|' -v os="$os" '$1=="device" && ("," $4 ",") ~ ("," os ",")'; fi
+}
+
+gap_evidence_get() { # client target qid -> "level<TAB>note"
+  awk -F'\t' -v t="$2" -v q="$3" '$1==t && $2==q {print $3"\t"$4; f=1} END{if(!f) print "\t"}' \
+    "$GAP_DIR/$1/evidence.tsv" 2>/dev/null || printf '\t\n'
+}
+gap_mark() {
+  local c=${1:-} t=${2:-} q=${3:-} lvl=${4:-} note=${5:-}
+  gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  [[ $t == business || $t =~ ^device:[A-Za-z0-9_-]{1,32}$ ]] || die "target: business | device:NAME"
+  [[ $q =~ ^[a-z0-9_]{1,40}$ ]] || die "bad question id"
+  case $lvl in verified|client-reported|not-assessed) ;; *) die "level: verified | client-reported | not-assessed";; esac
+  note=$(printf '%s' "$note" | tr -d '\000-\010\013-\037\177\t' | cut -c1-300)
+  if [[ $lvl == verified ]]; then
+    local att="$GAP_DIR/$c/evidence/${t/:/_}__${q}.png"
+    [[ -n $note || -f $att ]] || die "cannot mark 'verified' without a note describing what you checked, or an attached screenshot"
+  fi
+  local tmp; tmp=$(mktemp)
+  awk -F'\t' -v t="$t" -v q="$q" '!($1==t && $2==q)' "$GAP_DIR/$c/evidence.tsv" 2>/dev/null >"$tmp" || true
+  printf '%s\t%s\t%s\t%s\n' "$t" "$q" "$lvl" "$note" >>"$tmp"
+  mv "$tmp" "$GAP_DIR/$c/evidence.tsv"; chmod 600 "$GAP_DIR/$c/evidence.tsv"
+  info "marked $t/$q as $lvl"
+}
+gap_adjust() {
+  local c=${1:-} t=${2:-} q=${3:-} v=${4:-}
+  gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  [[ $v =~ ^(yes|no|unsure|na|clear)$ ]] || die "value: yes|no|unsure|na|clear"
+  local orig; orig=$(gap_e8 "$c" answers "$t" 2>/dev/null | awk -F= -v k="$q" '$1==k{print $2}')
+  gap_e8 "$c" answer "$t" "$q" "$v" || die "could not set answer (is the device added?)"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u '+%F %T')" "$t" "$q" "${orig:-none}" "$v" >>"$GAP_DIR/$c/adjust.tsv"
+  chmod 600 "$GAP_DIR/$c/adjust.tsv"
+  info "adjusted $t/$q: ${orig:-none} -> $v (recorded)"
+}
+gap_notes() {
+  local c=${1:-}; gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  shift || true
+  [[ $# -gt 0 ]] || { echo "$(gap_meta_get "$c" assessor_note)"; return 0; }
+  gap_meta_set "$c" assessor_note "$(printf '%s' "$*" | tr -d '\000-\010\013-\037\177' | cut -c1-600)"
+  info "note saved for '$c'"
+}
+
+gap_ingest() { # [client] -> re-encode queued screenshots (strip metadata/hidden content), root-side
+  local clients=() c
+  if [[ -n ${1:-} ]]; then gap_valid_name "$1"; clients=("$1"); else
+    for c in "$GAP_DIR"/*/; do [[ -d $c/incoming ]] && clients+=("$(basename "$c")"); done; fi
+  for c in "${clients[@]}"; do
+    local inc="$GAP_DIR/$c/incoming" ev="$GAP_DIR/$c/evidence" raw out base
+    [[ -d $inc ]] || continue
+    install -d -m 700 "$ev"
+    for raw in "$inc"/*; do
+      [[ -f $raw ]] || continue
+      base=$(basename "$raw"); base=${base%.*}
+      [[ $base =~ ^device_[A-Za-z0-9_-]{1,32}__[a-z0-9_]{1,40}$ ]] || { shred -u "$raw" 2>/dev/null || rm -f "$raw"; continue; }
+      out="$ev/$base.png"
+      if gap_reencode_image "$raw" "$out"; then
+        logger -t secbox "gap: screenshot ingested for $c ($base)" || true
+      else
+        logger -t secbox "gap: rejected bad screenshot for $c ($base)" || true; rm -f "$out"
+      fi
+      shred -u "$raw" 2>/dev/null || rm -f "$raw"
+    done
+  done
+}
+gap_reencode_image() { # raw out  -> clean PNG with pixels only (no metadata/exif/trailing payload)
+  python3 -I - "$1" "$2" <<'PY' 2>/dev/null
+import sys
+from PIL import Image
+Image.MAX_IMAGE_PIXELS = 40_000_000     # decompression-bomb guard
+raw, out = sys.argv[1], sys.argv[2]
+try:
+    im = Image.open(raw); im.load()
+except Exception:
+    sys.exit(1)
+if im.width * im.height > 40_000_000:
+    sys.exit(1)
+im = im.convert("RGB")
+m = max(im.size)
+if m > 2000:
+    r = 2000 / m
+    im = im.resize((max(1, int(im.width*r)), max(1, int(im.height*r))))
+clean = Image.new("RGB", im.size)       # new surface: copies pixels only, drops all metadata
+clean.putdata(list(im.getdata()))
+clean.save(out, "PNG", optimize=True)
+PY
+}
+
+gap_reap() {  # process spool markers for every client: first-use alert, submit, expiry; ingest images
+  local c now; now=$(date -u +%s)
+  for c in "$GAP_DIR"/*/; do
+    [[ -f $c/meta ]] || continue; c=$(basename "$c")
+    local sp="$GAP_DIR/$c/spool" st exp; st=$(gap_meta_get "$c" status); exp=$(gap_meta_get "$c" expiry)
+    [[ -d $sp ]] || continue
+    # screenshots waiting
+    ls "$sp"/upload-* >/dev/null 2>&1 && { gap_ingest "$c"; rm -f "$sp"/upload-*; }
+    # first contact
+    if [[ -f $sp/first-seen && -z $(gap_meta_get "$c" first_seen) ]]; then
+      gap_meta_set "$c" first_seen "$(date -u '+%F %T UTC')"
+      [[ $st == issued ]] && gap_meta_set "$c" status active
+      notify "SecBox $(host): gap client '$c' opened the assessment" default "memo" \
+        "Client '$c' (invoice $(gap_meta_get "$c" invoice)) just opened their assessment form."
+    fi
+    rm -f "$sp/first-seen"
+    # submission
+    if [[ -f $sp/submitted && $st != submitted && $st != finalised ]]; then
+      gap_meta_set "$c" status submitted; gap_meta_set "$c" submitted_at "$(date -u '+%F %T UTC')"
+      gap_ingest "$c"; gap_peer_remove "$c"; gap_tokens_rebuild; cmd_firewall --quiet
+      gap_email_draft "$c"
+      notify "SecBox $(host): gap assessment submitted by '$c'" high "inbox,satellite" \
+        "Client '$c' submitted. Review: sudo secbox gap review $c  then finalise and send."
+      rm -f "$sp/submitted"
+    fi
+    # expiry (not yet submitted)
+    if [[ -n $exp ]] && (( now > exp )) && [[ $st == issued || $st == active ]]; then
+      gap_meta_set "$c" status expired; gap_peer_remove "$c"; gap_tokens_rebuild; cmd_firewall --quiet
+      notify "SecBox $(host): gap link for '$c' expired" default "hourglass" \
+        "The assessment link for '$c' expired before submission. Issue a new one with: sudo secbox gap qr $c (after extending)."
+    fi
+  done
+}
+
+gap_verify() {
+  local f=${1:-}; [[ -f $f ]] || die "usage: secbox gap verify <report.pdf>  (its .sig must be beside it)"
+  [[ -s $GAP_SIGN_PUB ]] || die "no report-signing public key on this gateway"
+  local sig="$f.sig"; [[ -f $sig ]] || sig="${f%.pdf}.pdf.sig"
+  [[ -f $sig ]] || die "signature file not found ($f.sig)"
+  if openssl pkeyutl -verify -pubin -inkey "$GAP_SIGN_PUB" -rawin -in "$f" -sigfile "$sig" >/dev/null 2>&1; then
+    echo "VALID — signature matches this gateway's report-signing key."
+    echo "SHA-256: $(sha256sum "$f" | cut -d' ' -f1)"
+    echo "Key fingerprint: $(gap_key_fpr)"
+  else
+    echo "INVALID — this file does not match its signature (altered, or signed by a different key)."; return 1
+  fi
+}
+
+gap_delete() {
+  local c=${1:-} all=no; [[ $c == --all ]] && { all=yes; c=""; }
+  if [[ $all == yes ]]; then
+    local x; for x in "$GAP_DIR"/*/; do [[ -d $x ]] && gap_delete "$(basename "$x")" --yes; done; return 0
+  fi
+  gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  [[ ${2:-} == --yes ]] || { read -r -p "Delete ALL data for gap client '$c' (answers, evidence, reports)? [y/N] " a; [[ $a =~ ^[Yy]$ ]] || { echo "cancelled"; return 0; }; }
+  with_lock
+  gap_peer_remove "$c"
+  find "$GAP_DIR/$c" -type f -exec shred -u {} + 2>/dev/null || true
+  rm -rf "$GAP_DIR/$c"
+  gap_tokens_rebuild; cmd_firewall --quiet
+  logger -t secbox "gap: client '$c' deleted" || true
+  info "gap client '$c' deleted."
+}
+
+gap_help() { cat <<'EOF'
+secbox gap — paid Essential Eight gap assessment (client fills a form; you issue a signed report)
+
+  add <client> --invoice <n> --email <addr> [--valid-days N]   Create a PAID client + QR (default 14 days)
+  mark-paid <client> [--source X] [--ref Y]                    Record a payment (manual / future Stripe)
+  qr <client>                     Re-show the WireGuard QR, form link and printable instruction sheet
+  list                            All gap clients and their status
+  review <client>                 Show answers + evidence levels
+  mark <client> <business|device:NAME> <qid> <verified|client-reported|not-assessed> ["note"]
+  adjust <client> <business|device:NAME> <qid> <yes|no|unsure|na>   Change an answer (recorded)
+  notes <client> ["text"]         Set/show your overall assessor note
+  report <client> [--draft]       Build the report (HTML+text) for review
+  finalise <client>               Lock + sign a numbered PDF (signature + SHA-256)
+  send <client>                   Email the finalised report to the client (Resend)
+  verify <report.pdf>             Check a signed PDF against this gateway's key
+  delete <client> | --all         Erase a client's data now
+EOF
+}
+
+
+# ----------------------------------------------------------------------------- gap report
+weight_word() { case $1 in 3) echo "Critical";; 2) echo "Important";; *) echo "Needed";; esac; }
+ghx() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' <<<"${1:-}"; }
+gap_ans_word() { case $1 in yes) echo "Yes";; no) echo "No";; unsure) echo "Not sure";; na) echo "N/A";; *) echo "—";; esac; }
+gap_result() { # answer -> result word + css
+  case $1 in yes) echo "Met met";; na) echo "N/A na";; no|unsure) echo "Not met no";; *) echo "Not assessed un";; esac
+}
+gap_tf() { case $1 in 3) echo "as soon as possible (critical items within 48 hours)";; 2) echo "within 2 weeks";; *) echo "within 1 month";; esac; }
+
+gap_report_html() { # client mode(draft|final) id version
+  local c=$1 mode=$2 rid=$3 ver=$4
+  local biz contact today sl fl n1 ntot vcnt ccnt ncnt uncnt
+  biz=$(gap_e8 "$c" profile | sed -n 's/^name=//p'); contact=$(gap_e8 "$c" profile | sed -n 's/^contact=//p')
+  today=$(date '+%-d %B %Y')
+  sl=$(gap_e8 "$c" score-raw); fl=$(gap_e8 "$c" fixes-raw)
+  n1=$(awk -F'|' '$4=="Maturity Level One"' <<<"$sl" | grep -c . || true)
+  # evidence tally across every answered requirement
+  local tmpc; tmpc=$(mktemp -d)
+  gap_e8 "$c" answers business >"$tmpc/business" 2>/dev/null || true
+  local d; for d in $(gap_e8 "$c" device list 2>/dev/null | awk '{print $1}'); do
+    gap_e8 "$c" answers "device:$d" >"$tmpc/device:$d" 2>/dev/null || true; done
+  ntot=0; vcnt=0; ccnt=0; ncnt=0; uncnt=0
+  _ev_count() { # target
+    local t=$1 id val lvl
+    while IFS='|' read -r scope strat w os id ftitle q fix; do
+      [[ -n $id ]] || continue
+      val=$(awk -F= -v k="$id" '$1==k{print $2}' "$tmpc/$t" 2>/dev/null)
+      [[ -n $val && $val != _updated ]] || { uncnt=$((uncnt+1)); continue; }
+      ntot=$((ntot+1))
+      read -r lvl _ < <(gap_evidence_get "$c" "$t" "$id") || true
+      case ${lvl:-client-reported} in verified) vcnt=$((vcnt+1));; not-assessed) ncnt=$((ncnt+1));; *) ccnt=$((ccnt+1));; esac
+    done < <(gap_questions_for "$c" "$t")
+  }
+  _ev_count business
+  for d in $(gap_e8 "$c" device list 2>/dev/null | awk '{print $1}'); do _ev_count "device:$d"; done
+
+  local an="" asname aquals abiz acontact
+  asname=${GAP_ASSESSOR_NAME:-}; aquals=${GAP_ASSESSOR_QUALS:-}; abiz=${GAP_ASSESSOR_BUSINESS:-}; acontact=${GAP_ASSESSOR_CONTACT:-}
+  an=$(gap_meta_get "$c" assessor_note)
+  local created submitted finalised
+  created=$(gap_meta_get "$c" created); submitted=$(gap_meta_get "$c" submitted_at); finalised=$(date -u '+%F')
+  local draftbadge=""; [[ $mode == draft ]] && draftbadge='<div class="draft">DRAFT — for assessor review, not yet signed or issued</div>'
+
+  cat <<EOF
+<!doctype html><html lang="en-AU"><head><meta charset="utf-8">
+<title>Essential Eight gap assessment — $(ghx "${biz:-$c}") — $(ghx "$rid")</title>
+<style>
+  @page { size:A4; margin:18mm 16mm 20mm;
+    @bottom-left { content:"$(ghx "${abiz:-SecBox assessment}")"; font-size:8pt; color:#5b6675; }
+    @bottom-center { content:"$(ghx "$rid") v$(ghx "$ver")"; font-size:8pt; color:#5b6675; }
+    @bottom-right { content:"Page " counter(page) " of " counter(pages); font-size:8pt; color:#5b6675; } }
+  * { box-sizing:border-box; }
+  body { font:10.5pt/1.5 "Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif; color:#1b2430; margin:0; }
+  h1 { font-size:21pt; margin:0 0 2mm; } h2 { font-size:13pt; margin:8mm 0 3mm; padding-bottom:1.5mm; border-bottom:2px solid #12324f; break-after:avoid; }
+  h3 { font-size:11pt; margin:5mm 0 1mm; } p { margin:0 0 2.5mm; } .muted { color:#5b6675; }
+  .cover { page-break-after:always; padding-top:10mm; }
+  .cover .brand { font-size:12pt; font-weight:700; color:#12324f; } .cover .big { font-size:40pt; font-weight:800; line-height:1; margin:6mm 0; }
+  dl.meta { display:grid; grid-template-columns:40mm 1fr; gap:1mm 4mm; margin:4mm 0; } dl.meta dt { color:#5b6675; } dl.meta dd { margin:0; font-weight:600; }
+  table { width:100%; border-collapse:collapse; margin:2mm 0; font-size:9.5pt; } th,td { text-align:left; vertical-align:top; padding:1.8mm 2mm; border-bottom:1px solid #d9dee5; }
+  th { font-size:8.5pt; text-transform:uppercase; letter-spacing:.03em; color:#5b6675; } tr { break-inside:avoid; }
+  .badge { display:inline-block; padding:.4mm 2mm; border-radius:8mm; font-weight:700; font-size:8.5pt; white-space:nowrap; }
+  .ml1,.met { background:#e3f4ea; color:#17663a; } .ny,.no { background:#fdf0dc; color:#8a4b00; } .na { background:#eef1f4; color:#5b6675; } .un { background:#f3e8e8; color:#9b1c1c; }
+  .ev-verified { background:#e3f4ea; color:#17663a; } .ev-client { background:#eef2f7; color:#2a4a6b; } .ev-na { background:#eef1f4; color:#5b6675; }
+  .headline { display:flex; gap:6mm; align-items:center; padding:5mm; border:1px solid #d9dee5; border-radius:3mm; margin:3mm 0; }
+  .big2 { font-size:30pt; font-weight:800; line-height:1; }
+  ol.fixes { padding-left:6mm; } ol.fixes li { margin:0 0 3mm; break-inside:avoid; } .w3 { color:#9b1c1c; font-weight:700; } .w2 { color:#8a4b00; font-weight:700; } .w1 { color:#5b6675; font-weight:700; }
+  blockquote { margin:1mm 0 2mm; padding:1mm 0 1mm 4mm; border-left:3px solid #c9d2db; color:#34435a; font-style:italic; }
+  .box { border:1px solid #d9dee5; border-radius:3mm; padding:4mm; margin:3mm 0; } .small { font-size:9pt; }
+  .draft { background:#fdf0dc; color:#8a4b00; border:1px solid #e3b778; border-radius:2mm; padding:2mm 3mm; font-weight:700; margin:3mm 0; }
+  code { background:#f3f5f7; padding:.5mm 1.5mm; border-radius:1.5mm; font-size:9pt; word-break:break-all; }
+</style></head><body>
+
+<section class="cover">
+  <div class="brand">$(ghx "${abiz:-Essential Eight assessment}")</div>
+  $draftbadge
+  <h1>Essential Eight gap assessment</h1>
+  <p class="muted">Self-assessment reviewed by a consultant against the ASD Essential Eight Maturity Model (November 2023), Maturity Level One.</p>
+  <div class="big">$(ghx "${biz:-$c}")</div>
+  <dl class="meta">
+    <dt>Report</dt><dd>$(ghx "$rid")  &nbsp;(version $(ghx "$ver"))</dd>
+    <dt>Prepared for</dt><dd>$(ghx "${biz:-$c}")${contact:+ — $(ghx "$contact")}</dd>
+    <dt>Prepared by</dt><dd>$(ghx "${asname:-(assessor name not set)}")${aquals:+, $(ghx "$aquals")}</dd>
+    <dt>Assessor</dt><dd>$(ghx "${abiz:-–}")${acontact:+ — $(ghx "$acontact")}</dd>
+    <dt>Answers collected</dt><dd>$(ghx "${created%% *}")${submitted:+ to $(ghx "${submitted%% *}")}</dd>
+    <dt>Valid as at</dt><dd>$(ghx "$finalised")</dd>
+    <dt>Framework</dt><dd>ACSC Essential Eight Maturity Model (November 2023), Maturity Level One</dd>
+  </dl>
+  <div class="box small"><strong>What this is.</strong> A point-in-time self-assessment, completed by the business and reviewed by the assessor named above.
+  It is <strong>not</strong> an audit or a certification; formal certification of Essential Eight maturity requires an independent assessor.
+  Every finding below is traceable to the client's own answer (the evidence), the specific Maturity Level One requirement it relates to, and — where the assessor verified it — a note or attached screenshot.</div>
+</section>
+
+<h2>Executive summary</h2>
+<div class="headline"><div class="big2">$n1<span class="small"> / 8</span></div>
+<div><strong>mitigation strategies at Maturity Level One</strong><br>
+<span class="small muted">$ntot requirements assessed: <strong>$vcnt verified</strong>, <strong>$ccnt client-reported</strong>$( ((ncnt>0)) && echo ", $ncnt not assessed"). Open actions: $(grep -c . <<<"$fl" || true), prioritised below.</span></div></div>
+<p class="small muted">Evidence levels — <span class="badge ev-verified">Verified</span> the assessor saw proof; <span class="badge ev-client">Client-reported</span> the business's own answer; <span class="badge ev-na">Not assessed</span> not answered or out of scope. Client-reported items are never counted as verified.</p>
+
+<h2>Maturity by strategy</h2>
+<table><thead><tr><th>Strategy</th><th>Maturity</th><th>Requirements met</th><th>Notes</th></tr></thead><tbody>
+EOF
+  local key imp name level met total gaps todo note cls
+  while IFS='|' read -r key imp name level met total gaps todo note; do
+    [[ -n $key ]] || continue
+    cls=ny; [[ $level == "Maturity Level One" ]] && cls=ml1
+    printf '<tr><td><strong>%s</strong></td><td><span class="badge %s">%s</span></td><td>%s of %s</td><td class="small">%s</td></tr>\n' \
+      "$(ghx "$name")" "$cls" "$(ghx "$level")" "$met" "$total" "$(ghx "$note")"
+  done <<<"$sl"
+  echo '</tbody></table>'
+
+  echo '<h2>Prioritised remediation plan</h2>'
+  if [[ -z $fl ]]; then echo '<p>No gaps were found among the requirements assessed.</p>'
+  else
+    echo '<ol class="fixes">'
+    local rank w sname title where fix st
+    while IFS='|' read -r rank w sname title where fix st; do
+      [[ -n $rank ]] || continue
+      printf '<li><div><span class="w%s">%s</span> — <strong>%s</strong> <span class="small muted">(%s · recommended: %s)</span></div><div class="small muted">Where: %s%s</div><div class="small">%s</div></li>\n' \
+        "$w" "$(weight_word "$w")" "$(ghx "$title")" "$(ghx "$sname")" "$(gap_tf "$w")" "$(ghx "$where")" \
+        "$([[ $st == unsure ]] && echo ' · client answered “not sure” — confirm before relying on this')" "$(ghx "$fix")"
+    done <<<"$fl"
+    echo '</ol>'
+  fi
+
+  # Assessor statement
+  cat <<EOF
+<h2>Assessor statement</h2>
+<div class="box">
+<p><strong>Prepared by:</strong> $(ghx "${asname:-(not set)}")${aquals:+ — $(ghx "$aquals")}${abiz:+, $(ghx "$abiz")}${acontact:+ ($(ghx "$acontact"))}.</p>
+<p><strong>Assessment dates:</strong> answers collected $(ghx "${created%% *}")${submitted:+ to $(ghx "${submitted%% *}")}; reviewed and issued $(ghx "$finalised"). <strong>Valid as at $(ghx "$finalised").</strong></p>
+<p>This is a self-assessment completed by the business and reviewed by the assessor against the ASD Essential Eight Maturity Model (November 2023) at Maturity Level One. <strong>It is not an audit or certification;</strong> formal certification requires an independent assessor. A strategy is shown at Maturity Level One only where every applicable Level One requirement assessed here is met.</p>
+EOF
+  [[ -n $an ]] && echo "<p><strong>Assessor note.</strong> $(ghx "$an")</p>"
+  cat <<EOF
+<p><strong>Reassessment.</strong> We recommend reassessing within 12 months, or sooner after any major change (new systems, a security incident, significant staff or supplier changes).</p>
+<p class="small muted"><strong>Disclosure of interest.</strong> The assessor also offers paid remediation services to help close the gaps identified above. The business is free to engage any provider.</p>
+</div>
+
+<h2>How to verify this report</h2>
+<div class="box small">
+<p>This report is issued as a signed PDF. To confirm it is genuine and has not been altered since issue:</p>
+<ol>
+<li>Keep the three files issued together: <code>$(ghx "$rid")-v$(ghx "$ver").pdf</code>, its signature <code>.pdf.sig</code>, and <code>.pdf.sha256</code>.</li>
+<li>Check the hash matches: <code>sha256sum -c $(ghx "$rid")-v$(ghx "$ver").pdf.sha256</code>.</li>
+<li>Check the signature against the assessor's published key with OpenSSL:<br>
+<code>openssl pkeyutl -verify -pubin -inkey report-sign.pub -rawin -in $(ghx "$rid")-v$(ghx "$ver").pdf -sigfile $(ghx "$rid")-v$(ghx "$ver").pdf.sig</code></li>
+</ol>
+<p>Any change to a single byte of the PDF makes verification fail. The assessor can confirm authenticity directly with <code>sudo secbox gap verify &lt;file.pdf&gt;</code>.</p>
+</div>
+
+<h2>Document control</h2>
+<dl class="meta">
+  <dt>Report ID</dt><dd>$(ghx "$rid")</dd>
+  <dt>Version</dt><dd>$(ghx "$ver")</dd>
+  <dt>Issued</dt><dd>$(ghx "$finalised")</dd>
+  <dt>Signing key</dt><dd class="small">ed25519 · fingerprint $(ghx "$(gap_key_fpr 2>/dev/null)")</dd>
+  <dt>Integrity</dt><dd class="small">The SHA-256 hash and detached signature of this PDF are issued alongside it and recorded in the assessor's append-only ledger. Superseded versions are retained.</dd>
+</dl>
+
+<h2>Appendix: traceability</h2>
+<p class="small muted">Every question maps to the specific Maturity Level One requirement it assesses, quoted verbatim from the published model. The model assigns no per-requirement identifier, so the strategy is cited and the requirement quoted. Requirement &rarr; question &rarr; the client's answer (evidence) &rarr; evidence level &rarr; result.</p>
+<table><thead><tr><th>Essential Eight requirement (Maturity Level One)</th><th>Question</th><th>Answer</th><th>Evidence</th><th>Result</th></tr></thead><tbody>
+EOF
+  _appendix_rows() { # target scopelabel
+    local t=$1 lab=$2 id val lvl note mtype quote rword rcls evcls evlab
+    while IFS='|' read -r scope strat w os id ftitle q fix; do
+      [[ -n $id ]] || continue
+      val=$(awk -F= -v k="$id" '$1==k{print $2}' "$tmpc/$t" 2>/dev/null)
+      read -r mtype quote < <("$E8BIN" ml1_for "$id") || true
+      { read -r lvl note < <(gap_evidence_get "$c" "$t" "$id") || true; }; lvl=${lvl:-client-reported}
+      [[ -z $val ]] && lvl="not-assessed"
+      case $lvl in verified) evcls=ev-verified; evlab=Verified;; not-assessed) evcls=ev-na; evlab="Not assessed";; *) evcls=ev-client; evlab="Client-reported";; esac
+      read -r rword rcls < <(gap_result "$val") || true
+      local reqcell
+      if [[ $mtype == ML1 ]]; then reqcell="<strong>$(ghx "$(gap_sname "$strat")")</strong> — Maturity Level One<blockquote>$(ghx "$quote")</blockquote>"
+      else reqcell="<strong>$(ghx "$(gap_sname "$strat")")</strong> — supporting practice toward Maturity Level One (no single Level One requirement to quote)"; fi
+      printf '<tr><td class="small">%s</td><td class="small">%s <span class="muted">[%s]</span></td><td>%s</td><td><span class="badge %s">%s</span></td><td><span class="badge %s">%s</span></td></tr>\n' \
+        "$reqcell" "$(ghx "$q")" "$lab" "$(gap_ans_word "$val")" "$evcls" "$evlab" "$rcls" "$rword"
+    done < <(gap_questions_for "$c" "$t")
+  }
+  _appendix_rows business "business"
+  for d in $(gap_e8 "$c" device list 2>/dev/null | awk '{print $1}'); do _appendix_rows "device:$d" "$d"; done
+  rm -rf "$tmpc"
+  cat <<EOF
+</tbody></table>
+<p class="small muted">Framework source: Australian Signals Directorate, Essential Eight Maturity Model, last updated November 2023 (cyber.gov.au/essential-eight). Requirement wording is quoted from Appendix A of that document.</p>
+</body></html>
+EOF
+}
+gap_sname() { "$E8BIN" strategies | awk -F'|' -v k="$1" '$1==k{print $3; exit}'; }
+
+gap_report_text() { # client id version  -> plain-text companion
+  local c=$1 rid=$2 ver=$3
+  echo "ESSENTIAL EIGHT GAP ASSESSMENT — $(gap_e8 "$c" profile | sed -n 's/^name=//p')"
+  echo "Report $rid v$ver   Issued $(date -u '+%F')"
+  echo "Framework: ACSC Essential Eight Maturity Model (November 2023), Maturity Level One"
+  echo "Self-assessment reviewed by a consultant — not an audit or certification."
+  echo
+  gap_e8 "$c" score
+  echo
+  gap_e8 "$c" fixes
+  echo
+  echo "Verify: sha256sum -c $rid-v$ver.pdf.sha256 ; openssl signature check (see report)."
+}
+
+gap_report_cmd() {
+  local c=${1:-} draft=no; [[ ${2:-} == --draft ]] && draft=yes
+  gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  local rid ver; rid=$(gap_meta_get "$c" report_id); ver=$(gap_meta_get "$c" report_version)
+  rid=${rid:-DRAFT}; ver=${ver:-0}; [[ $draft == yes ]] && { rid="DRAFT"; }
+  gap_report_html "$c" "$([[ $draft == yes ]] && echo draft || echo final)" "$rid" "${ver:-0}"
+}
+
+gap_finalise() {
+  local c=${1:-} reason=""; shift || true
+  while (( $# )); do case $1 in --reason) reason=${2:-}; shift;; *) die "usage: secbox gap finalise <client> [--reason \"...\"]";; esac; shift; done
+  gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  command -v weasyprint >/dev/null || die "weasyprint not installed (re-run the installer on a 2 GB+ server)"
+  gap_sign_setup
+  local rid ver reports="$GAP_DIR/$c/reports"
+  rid=$(gap_meta_get "$c" report_id)
+  if [[ -z $rid ]]; then
+    local seq; seq=$(( $(cat "$GAP_DIR/seq" 2>/dev/null || echo 0) + 1 )); echo "$seq" >"$GAP_DIR/seq"; chmod 600 "$GAP_DIR/seq"
+    rid="SBX-$(date +%Y)-$(printf '%04d' "$seq")"; gap_meta_set "$c" report_id "$rid"
+  fi
+  ver=$(( $(gap_meta_get "$c" report_version 2>/dev/null || echo 0) + 1 ))
+  [[ $ver -gt 1 && -z $reason ]] && reason="correction"
+  local base="$reports/$rid-v$ver"
+  install -d -m 700 "$reports"
+  gap_report_html "$c" final "$rid" "$ver" >"$base.html"
+  gap_report_text "$c" "$rid" "$ver" >"$base.txt"
+  weasyprint "$base.html" "$base.pdf" >/dev/null 2>&1 || die "PDF generation failed"
+  [[ -s $base.pdf ]] || die "PDF is empty"
+  local sha; sha=$(sha256sum "$base.pdf" | cut -d' ' -f1)
+  printf '%s  %s\n' "$sha" "$(basename "$base.pdf")" >"$base.pdf.sha256"
+  openssl pkeyutl -sign -inkey "$GAP_SIGN_KEY" -rawin -in "$base.pdf" -out "$base.pdf.sig" 2>/dev/null \
+    || die "signing failed"
+  # append-only, hash-chained ledger entry
+  local prev chain; prev=$( { tail -n1 "$GAP_DIR/ledger.tsv" 2>/dev/null || true; } | cut -f7 || true); prev=${prev:-0000000000000000000000000000000000000000000000000000000000000000}
+  chain=$(printf '%s%s%s%s%s' "$prev" "$sha" "$rid" "$ver" "$c" | sha256sum | cut -c1-64)
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u '+%F %T UTC')" "$rid" "$ver" "$c" "$sha" "$prev" "$chain" >>"$GAP_DIR/ledger.tsv"
+  chmod 600 "$GAP_DIR/ledger.tsv"
+  printf '%s\tv%s\t%s\t%s\n' "$(date -u '+%F %T UTC')" "$ver" "$sha" "${reason:-initial issue}" >>"$reports/changelog.tsv"
+  gap_meta_set "$c" report_version "$ver"; gap_meta_set "$c" status finalised; gap_meta_set "$c" finalised_at "$(date -u +%s)"
+  chmod 0444 "$base.pdf" "$base.pdf.sig" "$base.pdf.sha256" "$base.html" "$base.txt"
+  info "Finalised $rid v$ver for '$c'."
+  echo "  PDF:        $base.pdf"
+  echo "  Signature:  $base.pdf.sig"
+  echo "  SHA-256:    $sha"
+  echo "  Verify:     sudo secbox gap verify $base.pdf"
+  echo "  Send to client: sudo secbox gap send $c"
+}
+
+gap_send() {
+  local c=${1:-}; gap_valid_name "$c"; [[ -d $GAP_DIR/$c ]] || die "no client '$c'"
+  email_ready || die "email is not set up (see: secbox email)"
+  local rid ver base to; rid=$(gap_meta_get "$c" report_id); ver=$(gap_meta_get "$c" report_version)
+  [[ -n $rid && -n $ver ]] || die "finalise the report first: secbox gap finalise $c"
+  base="$GAP_DIR/$c/reports/$rid-v$ver"; [[ -s $base.pdf ]] || die "finalised PDF not found; re-run finalise"
+  to=$(gap_meta_get "$c" email)
+  local save_to=$RESEND_TO; RESEND_TO=$to
+  email_report "Your Essential Eight gap assessment — $rid" \
+"Please find attached your Essential Eight gap assessment report ($rid, version $ver).
+
+This is a self-assessment reviewed by a consultant against the ASD Essential Eight Maturity Model
+(November 2023). It is not an audit or certification.
+
+The report is signed. To confirm it is genuine and unaltered, keep the three attached files together and:
+  sha256sum -c $rid-v$ver.pdf.sha256
+  openssl pkeyutl -verify -pubin -inkey report-sign.pub -rawin -in $rid-v$ver.pdf -sigfile $rid-v$ver.pdf.sig
+SHA-256: $(cut -d' ' -f1 "$base.pdf.sha256")
+Signing-key fingerprint: $(gap_key_fpr)
+
+Please reply to this email with any questions." \
+    "" "$base.pdf" "$base.pdf.sig" "$base.pdf.sha256" "$GAP_SIGN_PUB" \
+    && { RESEND_TO=$save_to; info "Report $rid v$ver emailed to the client ($to)."; } \
+    || { RESEND_TO=$save_to; die "email failed (see: journalctl -t secbox | grep email)"; }
+}
+
+gap_email_draft() { # on submit: high-priority draft to the admin for human-in-the-loop review
+  email_ready || return 0
+  local c=$1 tmp; tmp=$(mktemp)
+  gap_report_html "$c" draft DRAFT 0 >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+  email_report "[ACTION] Gap assessment submitted by '$c' — review before issuing" \
+"Client '$c' (invoice $(gap_meta_get "$c" invoice)) has submitted their Essential Eight gap assessment.
+
+A DRAFT report is attached for your review. Next steps on the gateway:
+  sudo secbox gap review $c
+  sudo secbox gap mark $c <target> <qid> verified \"what you checked\"   (needs a note or screenshot)
+  sudo secbox gap adjust $c <target> <qid> <yes|no|unsure|na>           (after talking to the client)
+  sudo secbox gap finalise $c                                          (sign the numbered PDF)
+  sudo secbox gap send $c                                              (email it to the client)
+
+Nothing is sent to the client until you run 'gap send'." \
+    "$tmp" && logger -t secbox "gap: draft emailed to admin for $c" || true
+  rm -f "$tmp"
 }
 
 cmd_firewall() {
@@ -1115,7 +1900,7 @@ MODLOCK_PRELOAD="wireguard veth nf_conntrack_netlink nfnetlink_queue nft_queue n
 
 seal_paths() { # files whose unexpected change means tampering
   local p
-  for p in /usr/local/sbin/secbox /usr/local/sbin/secbox-panel /usr/local/sbin/secbox-e8 /usr/local/sbin/secbox-vulnscan /usr/local/sbin/secbox-login-alert \
+  for p in /usr/local/sbin/secbox /usr/local/sbin/secbox-panel /usr/local/sbin/secbox-e8 /usr/local/sbin/secbox-vulnscan /usr/local/sbin/secbox-gapform /usr/local/sbin/secbox-login-alert \
            /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/sudoers /etc/sudoers.d/* \
            /etc/pam.d/sshd /etc/pam.d/login /etc/pam.d/sudo /etc/pam.d/su /etc/pam.d/common-* \
            /etc/passwd /etc/group /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys \
@@ -1222,6 +2007,7 @@ peer_check() { # rogue VPN peers = hidden backdoor access to the network
   blocks=$(grep -c '^\[Peer\]' "$WG_CONF" || true); markers=$(grep -c '^# BEGIN_PEER ' "$WG_CONF" || true)
   (( blocks > markers )) && echo "VPN config contains $((blocks - markers)) peer(s) not created by secbox ($WG_CONF)"
   while read -r n; do
+    [[ $n == gap-* ]] && continue
     [[ -n $n && ! -f $CLIENT_DIR/$n.conf ]] && echo "VPN peer '$n' has no device profile (added outside secbox?)"
   done < <(sed -n 's/^# BEGIN_PEER //p' "$WG_CONF")
   ip link show wg0 >/dev/null 2>&1 || return 0
@@ -1690,6 +2476,7 @@ cmd_status() {
   printf '  %-28s %s\n' "Vulnerabilities:" "$([[ -x $VULN ]] && "$VULN" report --summary 2>/dev/null || echo 'no scan yet: sudo secbox vulnscan run')"
   printf '  %-28s %s\n' "Data kept (device activity):" "${DATA_RETENTION_DAYS:-1} day(s), then auto-deleted  (DNS logging: $DNS_LOGGING)"
   printf '  %-28s %s\n' "Vulnerability auto-fix:" "$(vuln_autofix_state)"
+  printf '  %-28s %s\n' "Gap assessments:" "$(ls "$GAP_DIR"/*/meta >/dev/null 2>&1 && echo "$(ls -1d "$GAP_DIR"/*/ 2>/dev/null | wc -l) client(s)  (secbox gap list)" || echo none)"
   printf '  %-28s %s\n' "Email reports:" "$(email_ready && echo "on -> $RESEND_TO (last: $(cat "$STATE_DIR/email-last" 2>/dev/null || echo 'none yet'); offsite backup weekly: ${BACKUP_EMAIL:-yes})" || echo off)"
   printf '  %-28s %s\n' "DNS bypass alerts (7 days):" "$(b=$(dns_bypass_recent 168 || true); echo "${b:-none}")"
   printf '  %-28s %s\n' "Upload alert threshold:" "${UPLOAD_ALERT_MB} MB/hour (auto-quarantine: $AUTO_QUARANTINE)"
@@ -1767,6 +2554,7 @@ ESSENTIAL EIGHT (ACSC)
                           Vulnerability finder for THIS server (CVEs, updates, kernel, SSH, accounts, files)
   email status|key|test   Email reports through Resend (set RESEND_TO first)
   e8-assess ...           Business Essential Eight assessment (easiest: sudo secbox panel)
+  gap ...                 Paid Essential Eight gap assessment for clients (form + signed report)
   mfa enable|status       SSH multi-factor: key + authenticator code (auto-reverts unless confirmed)
   backup-test             Prove the newest backup restores (also runs weekly)
 
@@ -1859,6 +2647,24 @@ retention_enforce() {
   done
   # bypass alert stamps and any leftover destination-history files
   find "$TRAFFIC_DIR" -maxdepth 1 -type f \( -name '*.bypass-*' -mtime +1 -o -name '*.seen' \) -delete 2>/dev/null || true
+  gap_retention || true
+}
+
+gap_retention() {  # delete a client's answers/evidence GAP_RETENTION_DAYS after the report (signed PDFs + ledger kept)
+  local days=${GAP_RETENTION_DAYS:-90} c fin now; now=$(date -u +%s)
+  [[ $days =~ ^[0-9]+$ ]] || days=90
+  for c in "$GAP_DIR"/*/; do
+    [[ -f $c/meta ]] || continue; c=$(basename "$c")
+    [[ $(gap_meta_get "$c" status) == finalised ]] || continue
+    [[ $(gap_meta_get "$c" keep) == yes ]] && continue
+    [[ $(gap_meta_get "$c" purged) == yes ]] && continue
+    fin=$(gap_meta_get "$c" finalised_at); [[ $fin =~ ^[0-9]+$ ]] || continue
+    (( now - fin > days*86400 )) || continue
+    find "$GAP_DIR/$c/e8" "$GAP_DIR/$c/evidence" "$GAP_DIR/$c/incoming" "$GAP_DIR/$c/spool" -type f -exec shred -u {} + 2>/dev/null || true
+    rm -rf "$GAP_DIR/$c/e8" "$GAP_DIR/$c/evidence" "$GAP_DIR/$c/incoming" "$GAP_DIR/$c/spool" "$GAP_DIR/$c/session" "$GAP_DIR/$c/.token" "$GAP_DIR/$c/adjust.tsv" "$GAP_DIR/$c/evidence.tsv" 2>/dev/null || true
+    gap_meta_set "$c" purged yes
+    logger -t secbox "gap: answers for '$c' auto-deleted after ${days}d (signed report kept)" || true
+  done
 }
 
 cmd_flowguard() {
@@ -1909,6 +2715,7 @@ cmd_flowguard() {
   dns_bypass_scan || true
   ips_alert_scan || true
   retention_enforce || true
+  gap_reap || true
 }
 
 # DNS bypass: a device that resolves names somewhere other than SecBox escapes the filter
@@ -2398,6 +3205,14 @@ t_retention() { # no connection/DNS logs kept past the retention window (+1 day 
   [[ -z $(find /var/log/suricata -maxdepth 1 -name 'eve.json.*' -mtime +"$d" 2>/dev/null) ]] \
     && grep -q "MaxRetentionSec" /etc/systemd/journald.conf.d/secbox.conf 2>/dev/null
 }
+t_gap() {   # if gap assessments are in use, the form must be running VPN-only and sandboxed
+  ls "$GAP_DIR"/*/meta >/dev/null 2>&1 || return 0          # not in use -> pass
+  systemctl is-active --quiet secbox-gapform || return 1
+  local line; line=$(ss -ltn 2>/dev/null | grep ":${GAP_PORT:-8695} " || true)
+  [[ -n $line ]] || return 1
+  grep -q "${WG_NET4_PREFIX}\.1:${GAP_PORT:-8695}" <<<"$line" \
+    && ! grep -qE "(0\.0\.0\.0|\*):${GAP_PORT:-8695}" <<<"$line"
+}
 t_dohfresh() { [[ -n $(find "$DOH_DIR/last-refresh" -mtime -3 2>/dev/null) ]]; }
 t_quar()    { nft list set inet secbox quarantine4 >/dev/null; }
 t_dnslog()  { journalctl -q -u unbound --since -2h -o cat | has 'info: 1'; }
@@ -2471,6 +3286,7 @@ cmd_selftest() {
     st_check "vulnerability auto-fix not paused by a failed fix" t_autofix
     email_ready && st_check "email reports delivering (last send accepted by Resend)" t_email
     st_check "device-activity logs pruned to the retention window (data minimisation)" t_retention
+    st_check "gap-assessment form (if used) runs VPN-only and sandboxed" t_gap
     echo "Access & integrity"
     st_check "SSH: keys only, no root login, config valid" t_ssh
     st_check "fail2ban guarding SSH" t_f2b
@@ -3106,6 +3922,7 @@ main() {
     selftest|qa)      cmd_selftest "$@" ;;
     seal)             cmd_seal "$@" ;;
     e8|essential-eight) cmd_e8 "$@" ;;
+    gap)              cmd_gap "$@" ;;
     e8-assess|assess) need_root e8-assess
                       if [[ "$*" == "report --export" ]]; then   # export, then email the files
                         load_env; /usr/local/sbin/secbox-e8 report --export || exit $?
@@ -3768,6 +4585,56 @@ menu_protection() {
   done
 }
 
+gap_pick() { # prompt -> choose a gap client
+  local items=() c st
+  for c in "/var/lib/secbox-gap"/*/; do
+    [[ -f $c/meta ]] || continue; c=$(basename "$c")
+    st=$(grep -m1 '^status=' "/var/lib/secbox-gap/$c/meta" 2>/dev/null | cut -d= -f2)
+    items+=("$c" "${st:-?}")
+  done
+  [[ ${#items[@]} -gt 0 ]] || { msg "No gap-assessment clients yet. Use 'New paid client'."; return 1; }
+  menu "$1" "${items[@]}"
+}
+menu_gap() {
+  local c n inv em
+  while true; do
+    c=$(menu "Gap assessment — paid client Essential Eight assessments (form on their phone, you issue a signed report)." \
+      list    "List clients and their status" \
+      new     "New paid client (records invoice, issues QR)" \
+      qr      "Show a client's QR code, link & instruction sheet" \
+      review  "Review a client's answers" \
+      final   "Finalise & sign a client's report" \
+      send    "Email a finalised report to the client" \
+      verify  "Verify a signed report PDF" \
+      del     "Delete a client's data" \
+      help    "How this works" \
+      back    "<- Back") || return
+    case $c in
+      list)   show_cmd "Gap clients" "$SB" gap list ;;
+      new)    n=$(input "Short client name (letters, numbers, - or _):" "") || continue
+              [[ -n $n ]] || continue
+              inv=$(input "Invoice number (record of payment):" "") || continue
+              em=$(input "Client email address:" "") || continue
+              ask "Create PAID gap-assessment client '$n' (invoice $inv)?\n\nOnly do this once payment is recorded." \
+                && run_term "$SB" gap add "$n" --invoice "$inv" --email "$em" ;;
+      qr)     n=$(gap_pick "Show QR / link for which client?") || continue; run_term "$SB" gap qr "$n" ;;
+      review) n=$(gap_pick "Review which client?") || continue; show_cmd "Review: $n" "$SB" gap review "$n" ;;
+      final)  n=$(gap_pick "Finalise which client's report?") || continue
+              ask "Finalise and SIGN the report for '$n'?\n\nThis locks a numbered PDF. Corrections create a new version." \
+                && run_term "$SB" gap finalise "$n" ;;
+      send)   n=$(gap_pick "Email which client's report?") || continue
+              ask "Email the finalised report to '$n' now?" && run_term "$SB" gap send "$n" ;;
+      verify) local f; f=$(input "Full path to the report PDF to verify:" "") || continue
+              [[ -n $f ]] && show_cmd "Verify report" "$SB" gap verify "$f" ;;
+      del)    n=$(gap_pick "Delete which client's data?") || continue
+              ask_no "Delete ALL data for gap client '$n' (answers, evidence, reports)? This cannot be undone." \
+                && run_term "$SB" gap delete "$n" --yes ;;
+      help)   msg "1. Record payment, then 'New paid client' — you get a QR code and a printable sheet.\n2. The client scans it, connects over the VPN, and fills in the form on their phone. They can only reach the form — nothing else.\n3. You're alerted when they open it and when they submit. A draft report is emailed to you.\n4. 'Review' their answers; mark items Verified (needs a note or screenshot) or leave them Client-reported.\n5. 'Finalise & sign' creates a numbered, signed PDF. 'Email' sends it to the client.\n\nThe report quotes the official ASD Essential Eight wording and can be verified by anyone." ;;
+      back)   return ;;
+    esac
+  done
+}
+
 menu_monitor() {
   local c
   while true; do
@@ -4071,6 +4938,7 @@ main() {
       devices "VPN devices — add, QR code, revoke" \
       review  "Device security & privacy review — find & fix weak spots" \
       e8      "Essential Eight assessment — maturity score, fix list, printable report" \
+      gap     "Gap assessment clients — paid client assessments & signed reports" \
       vulns   "Vulnerability scan — find & fix weaknesses on this server" \
       data    "Data & leak protection — monitor & stop data leaving devices" \
       protect "Protection settings — SSH, isolation, website blocking" \
@@ -4083,6 +4951,7 @@ main() {
       devices) menu_devices ;;
       review)  menu_review ;;
       e8)      menu_e8 ;;
+      gap)     menu_gap ;;
       vulns)   menu_vulnscan ;;
       data)    menu_data ;;
       protect) menu_protection ;;
@@ -4352,6 +5221,64 @@ cmd_history() {
   done < <(tail -n +2 "$E8_DIR/history.tsv")
 }
 
+# ----------------------------------------------------------------------------- traceability map
+# Each question -> the official ACSC Essential Eight Maturity Model (November 2023) Maturity Level
+# One requirement it assesses, quoted verbatim. The published model assigns NO per-requirement
+# identifier, so (per policy) we cite the strategy and quote the requirement; we never invent IDs.
+# SUPPORT = a supporting practice toward the strategy with no single Level One line to quote.
+# Columns: question-id <TAB> ML1|SUPPORT <TAB> official requirement wording
+ml1map() { cat <<'E8MAP'
+b_mfa_email	ML1	Multi-factor authentication is used to authenticate users to their organisation’s online services that process, store or communicate their organisation’s sensitive data.
+b_mfa_finance	ML1	Multi-factor authentication is used to authenticate users to third-party online services that process, store or communicate their organisation’s sensitive data.
+b_mfa_cloud	ML1	Multi-factor authentication is used to authenticate users to third-party online services that process, store or communicate their organisation’s sensitive data.
+b_mfa_remote	ML1	Multi-factor authentication is used to authenticate users to their organisation’s online services that process, store or communicate their organisation’s sensitive data.
+b_bak_auto	ML1	Backups of data, applications and settings are performed and retained in accordance with business criticality and business continuity requirements.
+b_bak_offline	ML1	Backups of data, applications and settings are retained in a secure and resilient manner.
+b_bak_test	ML1	Restoration of data, applications and settings from backups to a common point in time is tested as part of disaster recovery exercises.
+b_bak_access	ML1	Unprivileged user accounts cannot access backups belonging to other user accounts.  Unprivileged user accounts are prevented from modifying and deleting backups.
+b_bak_retain	ML1	Backups of data, applications and settings are performed and retained in accordance with business criticality and business continuity requirements.
+b_bak_sync	ML1	Backups of data, applications and settings are synchronised to enable restoration to a common point in time.
+b_pat_network	ML1	Patches, updates or other vendor mitigations for vulnerabilities in operating systems of internet-facing servers and internet-facing network devices are applied within 48 hours of release when vulnerabilities are assessed as critical by vendors or when working exploits exist.  Operating systems that are no longer supported by vendors are replaced.
+b_pat_assets	ML1	An automated method of asset discovery is used at least fortnightly to support the detection of assets for subsequent vulnerability scanning activities.
+b_pat_online	ML1	Patches, updates or other vendor mitigations for vulnerabilities in online services are applied within 48 hours of release when vulnerabilities are assessed as critical by vendors or when working exploits exist.  Patches, updates or other vendor mitigations for vulnerabilities in online services are applied within two weeks of release when vulnerabilities are assessed as non-critical by vendors and no working exploits exist.
+b_pat_check	ML1	A vulnerability scanner is used at least weekly to identify missing patches or updates for vulnerabilities in office productivity suites, web browsers and their extensions, email clients, PDF software, and security products.  A vulnerability scanner is used at least fortnightly to identify missing patches or updates for vulnerabilities in operating systems of workstations, non-internet-facing servers and non-internet-facing network devices.
+b_adm_separate	ML1	Privileged users are assigned a dedicated privileged user account to be used solely for duties requiring privileged access.  Privileged user accounts (excluding those explicitly authorised to access online services) are prevented from accessing the internet, email and web services.
+b_adm_list	ML1	Requests for privileged access to systems, applications and data repositories are validated when first requested.
+b_adm_review	SUPPORT	
+b_mac_policy	ML1	Microsoft Office macros are disabled for users that do not have a demonstrated business requirement.  Microsoft Office macros in files originating from the internet are blocked.
+b_hard_policy	ML1	Web browser security settings cannot be changed by users.
+b_ac_approve	SUPPORT	
+d_os_upd	ML1	Patches, updates or other vendor mitigations for vulnerabilities in operating systems of workstations, non-internet-facing servers and non-internet-facing network devices are applied within one month of release.  Patches, updates or other vendor mitigations for vulnerabilities in operating systems of internet-facing servers and internet-facing network devices are applied within 48 hours of release when vulnerabilities are assessed as critical by vendors or when working exploits exist.
+d_os_sup	ML1	Operating systems that are no longer supported by vendors are replaced.
+d_pat_apps	ML1	Patches, updates or other vendor mitigations for vulnerabilities in office productivity suites, web browsers and their extensions, email clients, PDF software, and security products are applied within two weeks of release.
+d_pat_unsup	ML1	Office productivity suites, web browsers and their extensions, email clients, PDF software, Adobe Flash Player, and security products that are no longer supported by vendors are removed.
+d_pat_mobile	ML1	Patches, updates or other vendor mitigations for vulnerabilities in office productivity suites, web browsers and their extensions, email clients, PDF software, and security products are applied within two weeks of release.
+d_adm_std	ML1	Privileged users are assigned a dedicated privileged user account to be used solely for duties requiring privileged access.
+d_adm_web	ML1	Privileged user accounts (excluding those explicitly authorised to access online services) are prevented from accessing the internet, email and web services.
+d_ac_win	ML1	Application control is implemented on workstations.  Application control is applied to user profiles and temporary folders used by operating systems, web browsers and email clients.  Application control restricts the execution of executables, software libraries, scripts, installers, compiled HTML, HTML applications and control panel applets to an organisation-approved set.
+d_ac_mac	SUPPORT	
+d_ac_linux	SUPPORT	
+d_ac_mobile	SUPPORT	
+d_mac_inet	ML1	Microsoft Office macros in files originating from the internet are blocked.
+d_mac_off	ML1	Microsoft Office macros are disabled for users that do not have a demonstrated business requirement.
+d_mac_av	ML1	Microsoft Office macro antivirus scanning is enabled.
+d_mac_lock	ML1	Microsoft Office macro security settings cannot be changed by users.
+d_hard_ads	ML1	Web browsers do not process web advertisements from the internet.
+d_hard_java	ML1	Internet Explorer 11 is disabled or removed.  Web browsers do not process Java from the internet.
+d_hard_lock	ML1	Web browser security settings cannot be changed by users.
+d_bak	ML1	Backups of data, applications and settings are performed and retained in accordance with business criticality and business continuity requirements.
+g_mfa	ML1	Multi-factor authentication is used to authenticate users to their organisation’s online services that process, store or communicate their organisation’s sensitive data.  Multi-factor authentication uses either: something users have and something users know, or something users have that is unlocked by something users know or are.
+g_patch_os	ML1	Patches, updates or other vendor mitigations for vulnerabilities in operating systems of internet-facing servers and internet-facing network devices are applied within 48 hours of release when vulnerabilities are assessed as critical by vendors or when working exploits exist.
+g_patch_apps	ML1	Patches, updates or other vendor mitigations for vulnerabilities in office productivity suites, web browsers and their extensions, email clients, PDF software, and security products are applied within two weeks of release.
+g_backups	ML1	Restoration of data, applications and settings from backups to a common point in time is tested as part of disaster recovery exercises.
+g_admin	ML1	Privileged user accounts (excluding those explicitly authorised to access online services) are prevented from accessing the internet, email and web services.  Unprivileged user accounts cannot logon to privileged operating environments.
+g_hardening	SUPPORT	
+g_appctl	ML1	Application control is applied to user profiles and temporary folders used by operating systems, web browsers and email clients.
+E8MAP
+}
+ml1_for() { ml1map | awk -F'\t' -v q="$1" '$1==q{print $2"\t"$3; exit}'; }
+bank() { questions_all; }   # raw question bank (for the gap assessment form)
+
 # ----------------------------------------------------------------------------- printable report
 h() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' <<<"$1"; }
 
@@ -4550,6 +5477,9 @@ main() {
     history)   cmd_history ;;
     report)    cmd_report "$@" ;;
     strategies) strategies ;;
+    ml1map)    ml1map ;;
+    ml1_for)   ml1_for "${1:-}" ;;
+    bank)      bank ;;
     questions) questions "${1:-business}" "${2:-}" ;;
     answer)    [[ $# -eq 3 ]] || die "usage: answer <business|device:NAME> <id> <yes|no|unsure|na|clear>"
                questions_all | cut -d'|' -f5 | grep -qx "$2" || die "unknown question id: $2"
@@ -6014,6 +6944,696 @@ SECBOX_VULNSCAN_EOF
 chmod 750 /usr/local/sbin/secbox-vulnscan
 install -d -m 700 /var/lib/secbox/devices
 
+# ----------------------------------------------------------------------------- gap assessment (paid)
+step "Installing the gap-assessment form and signing service"
+cat >/usr/local/sbin/secbox-gapform <<'SECBOX_GAPFORM_EOF'
+#!/usr/bin/env python3
+# =============================================================================
+#  secbox-gapform — VPN-only Essential Eight gap-assessment form (client-facing)
+#  Part of SecBox. Runs UNPRIVILEGED (user secbox-gap) under strict systemd
+#  sandboxing, bound ONLY to the VPN interface address. Python standard library
+#  only: no third-party packages, no external scripts, fonts or analytics.
+#
+#  It never touches WireGuard, nftables or any privileged state. It writes only
+#  inside one client's own folder, and signals the root side (revoke on submit,
+#  image re-encode, first-use alert) by dropping marker files in a spool dir
+#  that a systemd .path unit watches. Untrusted image bytes are NOT decoded
+#  here; they are quarantined for the root ingest step to re-encode.
+# =============================================================================
+import os, re, sys, json, time, html, hmac, hashlib, secrets, threading, signal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+BIND        = os.environ.get("GAP_BIND", "127.0.0.1")
+PORT        = int(os.environ.get("GAP_PORT", "8695"))
+GAP_DIR     = os.environ.get("GAP_DIR", "/var/lib/secbox-gap")
+BANK_FILE   = os.environ.get("GAP_BANK", "/usr/local/share/secbox/gap-bank.tsv")
+STRAT_FILE  = os.environ.get("GAP_STRAT", "/usr/local/share/secbox/gap-strategies.tsv")
+MAX_BODY    = int(os.environ.get("GAP_MAX_BODY", str(2 * 1024 * 1024)))      # 2 MiB request cap
+MAX_IMG     = int(os.environ.get("GAP_MAX_UPLOAD", str(3 * 1024 * 1024)))    # 3 MiB per screenshot
+MAX_FIELD   = 4000                                                           # chars per text field
+OSES        = ("windows", "macos", "linux", "ios", "android")
+ANSWERS     = ("yes", "no", "unsure", "na")
+NAME_RE     = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+QID_RE      = re.compile(r"^[a-z0-9_]{1,40}$")
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy":
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; "
+        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), camera=(), microphone=()",
+    "Cache-Control": "no-store, max-age=0",
+}
+
+# ----------------------------------------------------------------- question bank (read once)
+def load_bank():
+    strat = {}
+    try:
+        for ln in open(STRAT_FILE, encoding="utf-8"):
+            p = ln.rstrip("\n").split("|")
+            if len(p) >= 3:
+                strat[p[0]] = p[2]
+    except OSError:
+        pass
+    biz, dev = [], []
+    try:
+        for ln in open(BANK_FILE, encoding="utf-8"):
+            p = ln.rstrip("\n").split("|")
+            if len(p) < 8:
+                continue
+            scope, strategy, weight, oslist, qid, fixtitle, question, fix = p[:8]
+            item = {"scope": scope, "strategy": strategy, "sname": strat.get(strategy, strategy),
+                    "os": oslist, "id": qid, "q": question, "fix": fix}
+            if scope == "business":
+                biz.append(item)
+            elif scope == "device":
+                dev.append(item)
+    except OSError:
+        pass
+    return biz, dev
+
+BIZ_Q, DEV_Q = load_bank()
+
+def dev_q_for(osname):
+    return [q for q in DEV_Q if osname in q["os"].split(",")]
+
+# ----------------------------------------------------------------- token / client resolution
+def sha(tok):
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()
+
+def resolve_token(tok):
+    """Return client name if the token maps to a live, unexpired assessment, else None."""
+    if not tok or len(tok) > 128 or not re.match(r"^[A-Za-z0-9_-]+$", tok):
+        return None
+    want = sha(tok)
+    path = os.path.join(GAP_DIR, "tokens.map")
+    try:
+        rows = open(path, encoding="utf-8").read().splitlines()
+    except OSError:
+        return None
+    now = int(time.time())
+    client = None
+    for ln in rows:                      # constant-time compare against every row (no early-out leak)
+        parts = ln.split("\t")
+        if len(parts) != 3:
+            continue
+        h, c, exp = parts
+        if hmac.compare_digest(h, want) and NAME_RE.match(c) and exp.isdigit() and now < int(exp):
+            client = c
+    return client
+
+def cdir(client):
+    return os.path.join(GAP_DIR, client)
+
+def meta_get(client, key):
+    try:
+        for ln in open(os.path.join(cdir(client), "meta"), encoding="utf-8"):
+            if ln.startswith(key + "="):
+                return ln.rstrip("\n").split("=", 1)[1]
+    except OSError:
+        pass
+    return ""
+
+def is_open(client):
+    return meta_get(client, "status") in ("issued", "active")
+
+# ----------------------------------------------------------------- per-client answer store
+def _clean(v):
+    v = v.replace("\x00", "").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return v[:MAX_FIELD].strip()
+
+def ans_path(client, target):
+    e8 = os.path.join(cdir(client), "e8")
+    if target == "business":
+        return os.path.join(e8, "business.ans")
+    m = re.match(r"^device:([A-Za-z0-9_-]{1,32})$", target)
+    if m and os.path.exists(os.path.join(e8, "devices", m.group(1) + ".os")):
+        return os.path.join(e8, "devices", m.group(1) + ".ans")
+    return None
+
+def get_answers(client, target):
+    p = ans_path(client, target)
+    out = {}
+    if p:
+        try:
+            for ln in open(p, encoding="utf-8"):
+                if "=" in ln:
+                    k, v = ln.rstrip("\n").split("=", 1)
+                    out[k] = v
+        except OSError:
+            pass
+    return out
+
+def set_answer(client, target, qid, value):
+    p = ans_path(client, target)
+    if not p or not QID_RE.match(qid) or value not in ANSWERS + ("clear",):
+        return False
+    cur = get_answers(client, target)
+    if value == "clear":
+        cur.pop(qid, None)
+    else:
+        cur[qid] = value
+    cur["_updated"] = time.strftime("%Y-%m-%d %H:%M")
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for k, v in cur.items():
+            f.write("%s=%s\n" % (k, v))
+    os.replace(tmp, p)
+    return True
+
+def set_profile(client, key, value):
+    if key not in ("name", "contact"):
+        return
+    p = os.path.join(cdir(client), "e8", "profile")
+    lines = []
+    try:
+        lines = [l for l in open(p, encoding="utf-8").read().splitlines()
+                 if not l.startswith(key + "=")]
+    except OSError:
+        pass
+    lines.append("%s=%s" % (key, _clean(value)))
+    tmp = p + ".tmp"
+    open(tmp, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    os.replace(tmp, p)
+
+def profile_get(client, key):
+    try:
+        for ln in open(os.path.join(cdir(client), "e8", "profile"), encoding="utf-8"):
+            if ln.startswith(key + "="):
+                return ln.rstrip("\n").split("=", 1)[1]
+    except OSError:
+        pass
+    return ""
+
+def list_devices(client):
+    d = os.path.join(cdir(client), "e8", "devices")
+    out = []
+    try:
+        for fn in sorted(os.listdir(d)):
+            if fn.endswith(".os"):
+                nm = fn[:-3]
+                out.append((nm, open(os.path.join(d, fn), encoding="utf-8").read().strip()))
+    except OSError:
+        pass
+    return out
+
+def add_device(client, name, osname):
+    if not NAME_RE.match(name) or osname not in OSES:
+        return False
+    d = os.path.join(cdir(client), "e8", "devices")
+    os.makedirs(d, exist_ok=True)
+    if len(list_devices(client)) >= 30 and not os.path.exists(os.path.join(d, name + ".os")):
+        return False
+    open(os.path.join(d, name + ".os"), "w", encoding="utf-8").write(osname + "\n")
+    return True
+
+def remove_device(client, name):
+    if not NAME_RE.match(name):
+        return
+    d = os.path.join(cdir(client), "e8", "devices")
+    for ext in (".os", ".ans"):
+        try:
+            os.unlink(os.path.join(d, name + ext))
+        except OSError:
+            pass
+
+def has_evidence(client, target, qid):
+    tgt = target.replace(":", "_")
+    return os.path.exists(os.path.join(cdir(client), "evidence", "%s__%s.png" % (tgt, qid)))
+
+def spool(client, marker, data=""):
+    d = os.path.join(cdir(client), "spool")
+    try:
+        os.makedirs(d, exist_ok=True)
+        tmp = os.path.join(d, marker + ".tmp")
+        open(tmp, "w", encoding="utf-8").write(data)
+        os.replace(tmp, os.path.join(d, marker))
+    except OSError:
+        pass
+    try:                                   # poke the root-side reaper's watch file (systemd .path)
+        with open(os.path.join(GAP_DIR, ".wake"), "w", encoding="utf-8") as w:
+            w.write(str(time.time()))
+    except OSError:
+        pass
+
+# ----------------------------------------------------------------- session / CSRF
+def session_csrf(client):
+    p = os.path.join(cdir(client), "spool", "session")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    try:
+        for ln in open(p, encoding="utf-8"):
+            if ln.startswith("csrf="):
+                return ln.rstrip("\n").split("=", 1)[1]
+    except OSError:
+        pass
+    tok = secrets.token_urlsafe(32)
+    try:
+        open(p, "w", encoding="utf-8").write("csrf=%s\ncreated=%d\n" % (tok, int(time.time())))
+    except OSError:
+        pass
+    return tok
+
+# ----------------------------------------------------------------- rate limiting (per token + IP)
+_RL_LOCK = threading.Lock()
+_RL = {}
+def rate_ok(key, limit=60, window=60):
+    now = time.time()
+    with _RL_LOCK:
+        q = _RL.setdefault(key, [])
+        while q and q[0] < now - window:
+            q.pop(0)
+        if len(q) >= limit:
+            return False
+        q.append(now)
+        if len(_RL) > 4096:                      # bound memory
+            for k in list(_RL)[:1024]:
+                _RL.pop(k, None)
+    return True
+
+# ----------------------------------------------------------------- HTML rendering
+CSS = """
+*{box-sizing:border-box}body{font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;
+color:#1b2430;margin:0;background:#f4f6f8}main{max-width:640px;margin:0 auto;padding:16px}
+header{background:#12324f;color:#fff;padding:18px 16px}header h1{margin:0;font-size:19px}
+header p{margin:4px 0 0;font-size:13px;opacity:.85}
+.card{background:#fff;border:1px solid #d9dee5;border-radius:12px;padding:16px;margin:14px 0}
+.q{padding:12px 0;border-bottom:1px solid #eef1f4}.q:last-child{border-bottom:0}
+.q p{margin:0 0 8px;font-weight:600}.hint{font-weight:400;color:#5b6675;font-size:14px;margin:6px 0 0}
+.opts{display:flex;flex-wrap:wrap;gap:8px}
+.opts label{flex:1;min-width:46%;border:1px solid #cdd4dc;border-radius:9px;padding:10px;text-align:center;cursor:pointer;font-size:15px}
+.opts input{position:absolute;opacity:0}
+.opts input:checked+span{font-weight:700}
+.opts label:has(input:checked){border-color:#12324f;background:#e8eef5}
+h2{font-size:16px;border-bottom:2px solid #12324f;padding-bottom:6px;margin:22px 0 8px}
+input[type=text],select{width:100%;padding:10px;border:1px solid #cdd4dc;border-radius:9px;font-size:15px}
+button{background:#12324f;color:#fff;border:0;border-radius:9px;padding:12px 16px;font-size:16px;cursor:pointer}
+button.sec{background:#fff;color:#12324f;border:1px solid #12324f}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.note{font-size:13px;color:#5b6675}.ok{color:#17663a}.warn{color:#9b1c1c}
+.ev{font-size:13px;color:#5b6675;margin-top:6px}
+footer{text-align:center;color:#5b6675;font-size:12px;padding:20px}
+"""
+
+def page(title, body):
+    return ("<!doctype html><html lang=en-AU><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>%s</title><style>%s</style></head><body>%s"
+            "<footer>SecBox gap assessment &middot; your answers stay on your assessor's "
+            "gateway</footer></body></html>" % (html.escape(title), CSS, body))
+
+def esc(s):
+    return html.escape(s or "", quote=True)
+
+def opt_block(target, item, chosen):
+    labels = [("yes", "Yes"), ("no", "No"), ("unsure", "Not sure"), ("na", "N/A")]
+    name = "%s__%s" % (target, item["id"])
+    opts = "".join(
+        "<label><input type=radio name=%s value=%s%s><span>%s</span></label>"
+        % (esc(name), v, " checked" if chosen == v else "", t) for v, t in labels)
+    ev = ""
+    if target != "business":
+        ev = ("<div class=ev>Optional: <a href='#up'>attach a screenshot as proof</a>%s</div>"
+              % (" &middot; <span class=ok>screenshot attached</span>"
+                 if False else ""))
+    return ("<div class=q><p>%s</p><div class=opts>%s</div>"
+            "<p class=hint>%s</p></div>" % (esc(item["q"]), opts, esc(item["fix"])))
+
+def closed_page(msg):
+    return page("Assessment link", "<header><h1>Essential Eight gap assessment</h1></header>"
+                "<main><div class=card><p>%s</p></div></main>" % esc(msg))
+
+# ----------------------------------------------------------------- form page
+def render_form(client, flash=""):
+    bizname = profile_get(client, "name")
+    contact = profile_get(client, "contact")
+    csrf = session_csrf(client)
+    ba = get_answers(client, "business")
+    devs = list_devices(client)
+
+    parts = ["<header><h1>Essential Eight gap assessment</h1>"
+             "<p>Answer honestly. You can stop and come back using the same link. "
+             "When you are finished, press <b>Submit</b> and your assessor takes it from there.</p></header><main>"]
+    if flash:
+        parts.append("<div class=card><p class=ok>%s</p></div>" % esc(flash))
+
+    f = ["<form method=post action=/save accept-charset=utf-8>",
+         "<input type=hidden name=csrf value=%s>" % esc(csrf)]
+
+    f.append("<div class=card><h2>Your business</h2>"
+             "<p class=note>So the report is addressed correctly.</p>"
+             "<p><label>Business name<br><input type=text name=biz_name maxlength=120 value='%s'></label></p>"
+             "<p><label>Your name &amp; email (optional)<br><input type=text name=biz_contact maxlength=160 value='%s'></label></p>"
+             "</div>" % (esc(bizname), esc(contact)))
+
+    f.append("<div class=card><h2>About the business</h2>")
+    for it in BIZ_Q:
+        f.append(opt_block("business", it, ba.get(it["id"], "")))
+    f.append("</div>")
+
+    f.append("<div class=card><h2>Your devices</h2><p class=note>Add each computer or phone used "
+             "for work, then answer the questions for it.</p>")
+    for nm, osn in devs:
+        da = get_answers(client, "device:%s" % nm)
+        f.append("<div class=row><b>%s</b> <span class=note>(%s)</span>"
+                 "<button class=sec name=act value='rmdev_%s'>Remove</button></div>"
+                 % (esc(nm), esc(osn), esc(nm)))
+        for it in dev_q_for(osn):
+            f.append(opt_block("device:%s" % nm, it, da.get(it["id"], "")))
+    if len(devs) < 30:
+        f.append("<div class=row style='margin-top:10px'>"
+                 "<input type=text name=newdev_name placeholder='Device name (e.g. Reception-PC)' maxlength=32 style='flex:2'>"
+                 "<select name=newdev_os style='flex:1'>"
+                 "<option value=''>Type…</option>"
+                 "<option value=windows>Windows PC</option><option value=macos>Mac</option>"
+                 "<option value=linux>Linux PC</option><option value=ios>iPhone/iPad</option>"
+                 "<option value=android>Android</option></select>"
+                 "<button class=sec name=act value=adddev>Add device</button></div>")
+    f.append("</div>")
+
+    f.append("<div class=card><div class=row>"
+             "<button name=act value=save>Save progress</button>"
+             "<button name=act value=submit>Submit to my assessor</button></div>"
+             "<p class=note>Submit locks your answers and tells your assessor. The link then closes.</p></div>")
+    f.append("</form>")
+
+    # evidence upload (separate multipart form)
+    f.append("<div class=card id=up><h2>Attach a screenshot (optional)</h2>"
+             "<p class=note>You can attach a screenshot as proof for one question "
+             "(PNG or JPEG, up to 3 MB). Your assessor reviews it. Images are re-saved to strip "
+             "hidden data.</p>"
+             "<form method=post action=/upload enctype=multipart/form-data>"
+             "<input type=hidden name=csrf value=%s>"
+             "<p><select name=qtarget>" % esc(csrf))
+    for nm, osn in devs:
+        for it in dev_q_for(osn):
+            tag = "device:%s|%s" % (nm, it["id"])
+            attached = " ✓ attached" if has_evidence(client, "device:%s" % nm, it["id"]) else ""
+            f.append("<option value='%s'>%s — %s%s</option>"
+                     % (esc(tag), esc(nm), esc(it["q"][:60]), attached))
+    f.append("</select></p><p class=row><input type=file name=shot accept='image/png,image/jpeg'>"
+             "<button class=sec>Upload screenshot</button></p></form></div>")
+
+    parts.append("".join(f))
+    parts.append("</main>")
+    return page("Gap assessment — %s" % (bizname or "your business"), "".join(parts))
+
+# ----------------------------------------------------------------- multipart (minimal, one file)
+def parse_multipart(body, boundary):
+    fields, fobj = {}, None
+    sep = b"--" + boundary
+    for part in body.split(sep):
+        if not part or part in (b"--\r\n", b"--", b"\r\n"):
+            continue
+        if b"\r\n\r\n" not in part:
+            continue
+        head, data = part.split(b"\r\n\r\n", 1)
+        data = data[:-2] if data.endswith(b"\r\n") else data
+        htxt = head.decode("latin-1", "replace")
+        m = re.search(r'name="([^"]*)"', htxt)
+        if not m:
+            continue
+        nm = m.group(1)
+        if 'filename="' in htxt:
+            fobj = (nm, data)
+        else:
+            fields[nm] = data.decode("utf-8", "replace")
+    return fields, fobj
+
+# ----------------------------------------------------------------- request handler
+class Handler(BaseHTTPRequestHandler):
+    server_version = "SecBox"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):          # no request logging (privacy) — systemd sees start/stop only
+        pass
+    def address_string(self):           # never reverse-resolve clients
+        return self.client_address[0]
+
+    def _send(self, code, html_body="", headers=None, ctype="text/html; charset=utf-8"):
+        data = html_body.encode("utf-8") if isinstance(html_body, str) else html_body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        if headers:
+            for k, v in headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _cookie_token(self):
+        c = self.headers.get("Cookie", "")
+        m = re.search(r"(?:^|;\s*)sbtok=([A-Za-z0-9_-]+)", c)
+        return m.group(1) if m else None
+
+    def _client(self, qs):
+        tok = (qs.get("t", [None])[0]) or self._cookie_token()
+        return tok, resolve_token(tok)
+
+    def _bad_origin(self):
+        # CSRF defence in depth: POST Origin/Referer host must be our bind:port
+        o = self.headers.get("Origin") or self.headers.get("Referer") or ""
+        if not o:
+            return False                # some mobile browsers omit it on same-origin POST
+        try:
+            h = urlparse(o).netloc
+        except Exception:
+            return True
+        return h not in ("%s:%d" % (BIND, PORT), BIND)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        qs = parse_qs(u.query)
+        tok, client = self._client(qs)
+        if u.path != "/":
+            return self._send(404, closed_page("Not found."))
+        if not client:
+            return self._send(200, closed_page("This assessment link is invalid or has expired. "
+                                               "Please contact your assessor for a new one."))
+        if not rate_ok("g:" + client):
+            return self._send(429, closed_page("Too many requests — please wait a moment."))
+        if not is_open(client):
+            return self._send(200, closed_page("This assessment has been submitted. Thank you — "
+                                               "your assessor will be in touch."))
+        spool(client, "first-seen", str(int(time.time())))     # root alerts on first contact
+        self._send(200, render_form(client), headers={
+            "Set-Cookie": "sbtok=%s; HttpOnly; SameSite=Strict; Path=/" % tok})
+
+    def _read_body(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        if n <= 0 or n > MAX_BODY:
+            return None
+        data, left = b"", n
+        while left > 0:
+            chunk = self.rfile.read(min(left, 65536))
+            if not chunk:
+                break
+            data += chunk
+            left -= len(chunk)
+        return data if len(data) == n else None
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        qs = parse_qs(u.query)
+        tok, client = self._client(qs)
+        if not client:
+            return self._send(403, closed_page("This link is invalid or has expired."))
+        if not is_open(client):
+            return self._send(403, closed_page("This assessment is closed."))
+        if self._bad_origin():
+            return self._send(403, closed_page("Request blocked."))
+        body = self._read_body()
+        if body is None:
+            return self._send(413, closed_page("That request was too large."))
+        ctype = self.headers.get("Content-Type", "")
+
+        if u.path == "/upload":
+            return self._handle_upload(client, body, ctype)
+        if u.path != "/save":
+            return self._send(404, closed_page("Not found."))
+        if not rate_ok("p:" + client):
+            return self._send(429, closed_page("Too many requests — please wait a moment."))
+
+        fields = {}
+        for k, v in parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True).items():
+            fields[k] = v[-1]
+        if not hmac.compare_digest(fields.get("csrf", ""), session_csrf(client)):
+            return self._send(403, closed_page("Your session expired. Reopen your link and try again."))
+
+        if "biz_name" in fields:
+            set_profile(client, "name", fields["biz_name"])
+        if "biz_contact" in fields:
+            set_profile(client, "contact", fields["biz_contact"])
+        for k, v in fields.items():
+            if "__" in k and v in ANSWERS:
+                target, qid = k.split("__", 1)
+                if target == "business" or target.startswith("device:"):
+                    set_answer(client, target, qid, v)
+
+        act = fields.get("act", "save")
+        flash = "Saved. You can come back any time with the same link."
+        if act == "adddev":
+            if add_device(client, fields.get("newdev_name", ""), fields.get("newdev_os", "")):
+                flash = "Device added."
+            else:
+                flash = "Could not add that device — check the name and type."
+        elif act.startswith("rmdev_"):
+            remove_device(client, act[6:])
+            flash = "Device removed."
+        elif act == "submit":
+            spool(client, "submitted", str(int(time.time())))
+            return self._send(200, closed_page("Thank you — your answers have been submitted to your "
+                                               "assessor. This link is now closed."))
+        self._send(303, "", headers={"Location": "/"})
+
+    def _handle_upload(self, client, body, ctype):
+        if not rate_ok("u:" + client, limit=10):
+            return self._send(429, closed_page("Too many uploads — please wait a moment."))
+        m = re.search(r"boundary=([^;]+)", ctype)
+        if "multipart/form-data" not in ctype or not m:
+            return self._send(400, closed_page("Bad upload."))
+        boundary = m.group(1).strip('"').encode("latin-1")
+        fields, fobj = parse_multipart(body, boundary)
+        if not hmac.compare_digest(fields.get("csrf", ""), session_csrf(client)):
+            return self._send(403, closed_page("Your session expired. Reopen your link and try again."))
+        if not fobj:
+            return self._send(400, closed_page("No image was selected."))
+        _, data = fobj
+        if len(data) == 0 or len(data) > MAX_IMG:
+            return self._send(413, closed_page("Image must be a PNG or JPEG up to 3 MB."))
+        # magic-byte sniff only (bytes are NOT decoded here; root re-encodes them safely)
+        is_png = data[:8] == b"\x89PNG\r\n\x1a\n"
+        is_jpg = data[:3] == b"\xff\xd8\xff"
+        if not (is_png or is_jpg):
+            return self._send(415, closed_page("That file is not a PNG or JPEG image."))
+        tgt = fields.get("qtarget", "")
+        mt = re.match(r"^(device:[A-Za-z0-9_-]{1,32})\|([a-z0-9_]{1,40})$", tgt)
+        if not mt or not ans_path(client, mt.group(1)):
+            return self._send(400, closed_page("Pick a question for the screenshot."))
+        inc = os.path.join(cdir(client), "incoming")
+        try:
+            os.makedirs(inc, exist_ok=True)
+            safe = "%s__%s" % (mt.group(1).replace(":", "_"), mt.group(2))
+            ext = "png" if is_png else "jpg"
+            raw = os.path.join(inc, "%s.%s" % (safe, ext))
+            with open(raw, "wb") as fh:
+                fh.write(data)
+            spool(client, "upload-%s" % secrets.token_hex(4), "%s %s" % (safe, ext))
+        except OSError:
+            return self._send(500, closed_page("Could not save the image. Please try again."))
+        self._send(303, "", headers={"Location": "/#up"})
+
+# ----------------------------------------------------------------- bootstrap
+def main():
+    if not os.path.isdir(GAP_DIR):
+        sys.stderr.write("gap dir %s missing\n" % GAP_DIR)
+        sys.exit(1)
+    httpd = ThreadingHTTPServer((BIND, PORT), Handler)
+    httpd.daemon_threads = True
+    httpd.timeout = 30
+    signal.signal(signal.SIGTERM, lambda *a: (httpd.shutdown(), sys.exit(0)))
+    sys.stderr.write("secbox-gapform listening on %s:%d\n" % (BIND, PORT))
+    httpd.serve_forever()
+
+if __name__ == "__main__":
+    main()
+SECBOX_GAPFORM_EOF
+chmod 755 /usr/local/sbin/secbox-gapform
+
+# dedicated unprivileged user for the client-facing form (never runs as root)
+id -u secbox-gap >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --no-create-home \
+  --shell /usr/sbin/nologin --user-group secbox-gap
+
+install -d -m 750 -o root -g secbox-gap /var/lib/secbox-gap
+install -d -m 700 /etc/secbox/gap
+
+# question bank + strategy names shared (read-only) with the form
+install -d -m 755 /usr/local/share/secbox
+/usr/local/sbin/secbox-e8 bank >/usr/local/share/secbox/gap-bank.tsv 2>/dev/null || true
+/usr/local/sbin/secbox-e8 strategies >/usr/local/share/secbox/gap-strategies.tsv 2>/dev/null || true
+chmod 644 /usr/local/share/secbox/gap-bank.tsv /usr/local/share/secbox/gap-strategies.tsv 2>/dev/null || true
+
+# the client-facing form: unprivileged, VPN-only, strict systemd sandbox, no outbound network
+cat >/etc/systemd/system/secbox-gapform.service <<EOF
+[Unit]
+Description=SecBox Essential Eight gap-assessment form (VPN-only)
+After=network-online.target wg-quick@wg0.service nftables.service
+Wants=wg-quick@wg0.service
+StartLimitIntervalSec=0
+[Service]
+User=secbox-gap
+Group=secbox-gap
+Environment=GAP_BIND=${WG_NET4_PREFIX}.1 GAP_PORT=${GAP_PORT} GAP_DIR=/var/lib/secbox-gap GAP_BANK=/usr/local/share/secbox/gap-bank.tsv GAP_STRAT=/usr/local/share/secbox/gap-strategies.tsv
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/secbox-gapform
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/secbox-gap
+ReadOnlyPaths=/usr/local/share/secbox
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @obsolete @mount @swap @reboot @raw-io
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+MemoryMax=256M
+TasksMax=64
+IPAddressDeny=any
+IPAddressAllow=localhost ${WG_NET4_PREFIX}.0/24 ${WG_NET6_PREFIX}/64
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# root-side reaper: revoke on submit/expiry, re-encode screenshots, first-use alert
+cat >/etc/systemd/system/secbox-gap-reap.service <<'EOF'
+[Unit]
+Description=SecBox gap-assessment reaper (revoke/expire/ingest)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/secbox gap reap
+EOF
+cat >/etc/systemd/system/secbox-gap-reap.path <<'EOF'
+[Unit]
+Description=Watch the gap spool and run the reaper promptly
+[Path]
+PathModified=/var/lib/secbox-gap/.wake
+Unit=secbox-gap-reap.service
+[Install]
+WantedBy=multi-user.target
+EOF
+: >/var/lib/secbox-gap/.wake; chown root:secbox-gap /var/lib/secbox-gap/.wake; chmod 660 /var/lib/secbox-gap/.wake
+
+systemctl daemon-reload
+systemctl enable --now secbox-gapform.service >/dev/null 2>&1 || echo "WARNING: gap form did not start (starts once the VPN is up)"
+systemctl enable --now secbox-gap-reap.path >/dev/null 2>&1 || true
+
+
 [[ -n $NTFY_TOPIC ]] || NTFY_TOPIC="secbox-$(openssl rand -hex 12)"
 cat >/etc/secbox/secbox.env <<EOF
 # SecBox settings. After editing, run: sudo secbox firewall
@@ -6037,6 +7657,13 @@ UPLOAD_ALERT_MB="$UPLOAD_ALERT_MB"
 AUTO_QUARANTINE="$AUTO_QUARANTINE"
 DNS_LOGGING="$DNS_LOGGING"
 DATA_RETENTION_DAYS="$DATA_RETENTION_DAYS"
+GAP_PORT="$GAP_PORT"
+GAP_VALID_DAYS="$GAP_VALID_DAYS"
+GAP_RETENTION_DAYS="$GAP_RETENTION_DAYS"
+GAP_ASSESSOR_NAME="$GAP_ASSESSOR_NAME"
+GAP_ASSESSOR_QUALS="$GAP_ASSESSOR_QUALS"
+GAP_ASSESSOR_BUSINESS="$GAP_ASSESSOR_BUSINESS"
+GAP_ASSESSOR_CONTACT="$GAP_ASSESSOR_CONTACT"
 MODULE_LOCK="$MODULE_LOCK"
 SMTP_BLOCK="$SMTP_BLOCK"
 SSH_MFA="$SSH_MFA"
