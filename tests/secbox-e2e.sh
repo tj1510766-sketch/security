@@ -259,6 +259,13 @@ secbox forget testa >/dev/null 2>&1
 tn "forget needs a target"                          secbox forget
 t  "no permanent destination-history (.seen) files" sh -c "! ls /var/lib/secbox/traffic/*.seen >/dev/null 2>&1"
 
+echo "== 15c. Threat intelligence (always-updating feeds)"
+t  "threatintel reports the feeds and ages"          sh -c "secbox threatintel | grep -q 'THREAT INTELLIGENCE'"
+t  "abuse.ch + community rule sources are enabled"   sh -c "suricata-update list-enabled-sources 2>/dev/null | grep -q 'abuse.ch/feodotracker'"
+t  "Feodo C2 is set to BLOCK, not just alert"        sh -c "grep -q '^drop .*Feodo Tracker' /var/lib/suricata/rules/suricata.rules"
+t  "threat-intel rules are fresh (<10 days)"         sh -c "find /var/lib/suricata/rules/suricata.rules -mtime -10 | grep -q ."
+t  "DNS blocklist is fresh (<10 days)"               sh -c "find /etc/unbound/secbox-blocklist.conf -mtime -10 | grep -q ."
+
 echo "== 16. ACSC Essential Eight"
 for m in /tmp /var/tmp /home; do
   cp /bin/true "$m/sbx-e8-exec" && chmod 755 "$m/sbx-e8-exec"

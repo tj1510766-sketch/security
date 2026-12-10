@@ -528,6 +528,7 @@ menu_data() {
       level    "Tracker & telemetry blocking level      [now: ${lvl:-?}]" \
       ipsmode  "Intrusion prevention (Suricata)         [now: ${ips:-off}]" \
       ipsalert "Intrusion-prevention events" \
+      intel    "Threat intelligence: feeds & when they last updated" \
       thresh   "Upload alert threshold                  [now: ${thr:-500} MB/hour]" \
       autoq    "Auto-quarantine on suspicious upload    [now: ${aq:-no}]" \
       doh      "Block encrypted-DNS bypass (DoH/DoT)    [now: ${doh:-yes}]" \
@@ -563,6 +564,7 @@ menu_data() {
                   off "Off") || continue
                run_term "$SB" ips "$v" ;;
       ipsalert) show_cmd "Intrusion-prevention events (24h)" "$SB" ips alerts 24 ;;
+      intel)   show_cmd "Threat intelligence" "$SB" threatintel ;;
       thresh)  v=$(input "Alert when a device uploads more than this many MB in one hour:" "${thr:-500}") || continue
                show_cmd "Setting" "$SB" set UPLOAD_ALERT_MB "$v" ;;
       autoq)   if [[ $aq == yes ]]; then ask "Turn OFF automatic quarantine? (you'll still get alerts)" && show_cmd "Setting" "$SB" set AUTO_QUARANTINE no

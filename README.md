@@ -297,7 +297,7 @@ sudo secbox traffic laptop 168  # one device, last 7 days
 | Layer | What it does |
 |---|---|
 | **Malware, phishing, ads, trackers, telemetry** | Blocked at DNS by StevenBlack, hagezi Pro and hagezi Threat-Intelligence feeds, plus the built-in telemetry lists of Windows, Apple, Samsung, Xiaomi, Amazon, TikTok, LG/Roku TVs and more. Strict mode blocks about 425,000 domains. `secbox privacy max` is more aggressive. |
-| **Intrusion prevention** (Suricata, inline) | Every packet to and from your devices is checked against tens of thousands of Emerging Threats signatures. Malware command-and-control, botnets, compromised hosts, phishing, crypto-miners and exploit kits are **blocked**; everything else raises an alert. It's fail-open, so if the engine restarts your internet keeps working. |
+| **Intrusion prevention** (Suricata, inline) | Every packet to and from your devices is checked against tens of thousands of Emerging Threats signatures. Malware command-and-control, botnets, compromised hosts, phishing, crypto-miners and exploit kits are **blocked**; everything else raises an alert. It's fail-open, so if the engine restarts your internet keeps working. Signatures come from **Emerging Threats Open plus abuse.ch** (Feodo Tracker C2 — blocked — SSL/JA3 blacklists) **and community feeds** for the widest free coverage; see "Threat intelligence" below. |
 | **Upload anomaly guard** | Each device's hourly upload is compared with your limit (default 500 MB/hour) and with 8× its own 7-day average, and you get a phone alert. With `AUTO_QUARANTINE yes` the device is also cut off. |
 | **Quarantine** | `sudo secbox quarantine <device>` cuts all its internet traffic instantly, including open connections. Release it with `secbox release <device>`. |
 | **No hidden lookups** | Plain DNS, DNS-over-TLS and DNS-over-HTTPS (DoH) to public resolvers are all blocked, on any port (which also stops DNS on alternate ports such as 5353). DoH provider names (`cloudflare-dns.com`, `dns.google`, `dns.quad9.net`, NextDNS, AdGuard, Avast's `dns.avastdns.com` and others) are refused at DNS. Their real addresses are looked up daily over encrypted DNS and blocked too, and the intrusion prevention drops any encrypted connection that **names** one of them (TLS or QUIC server name), whatever address it goes to. So nothing can sneak around the filter by name, by address, or with addresses built into the app. Firefox's automatic DoH and iCloud Private Relay are told to stand down. A device that tries is named in a "bypassing SecBox DNS" alert. |
@@ -576,6 +576,28 @@ Threat signatures (Suricata) and blocklists update weekly. The automatic schedul
 | Weekly, Monday about 2 am Brisbane | Blocklist refresh, threat-signature update, Lynis audit, **backup restore test**, **Essential Eight gateway report**, debsums program check |
 | Daily | Automatic security patches; reboot at 3:30 am Brisbane only if needed |
 | Daily, with the daily report | Encrypted-DNS provider addresses refreshed; security updates near their deadline flagged |
+
+### Threat intelligence — always up to date (not AI)
+
+SecBox has no machine-learning "self-learning"; what it does is **continuously pull curated, reputable cyber-security feeds** and apply them, so protection tracks the latest threats on its own. Nothing from a feed is ever executed as a command — feeds only add detection/blocking rules and blocked-domain lists.
+
+```bash
+sudo secbox threatintel          # every feed, its size, and when it last updated
+sudo secbox ips sources          # the enabled intrusion-prevention rule sources
+```
+
+| Feed | Covers | Refreshes |
+|---|---|---|
+| Emerging Threats Open + abuse.ch (Feodo, SSL/JA3) + community rulesets | malware, C2, botnets, exploit kits, scanning (~65k rules) | weekly |
+| StevenBlack + hagezi (Pro, Threat-Intel, DoH, native telemetry) | malicious/ad/tracker/telemetry domains (~395k) | weekly |
+| Ubuntu OVAL (CVE/USN) + CISA Known-Exploited | vulnerabilities on *this* server | daily |
+| Learned encrypted-DNS (DoH/DoT) provider addresses | apps bypassing the filter | daily |
+| Ubuntu Security (apt) | OS patches | daily |
+
+- **High-confidence feeds block; broader feeds only alert.** abuse.ch Feodo C2 is dropped; the noisier aggregated feeds (SSL/JA3, community lists, scan/traffic ID) raise alerts only, so wider coverage never silently blocks legitimate traffic.
+- **A bad download can't break protection.** Each rule update is validated (`suricata -T`) before it goes live; if it fails, the previous ruleset is kept. If any source is unreachable, the last good copy of it is used.
+- **You're told if learning stops.** If the rules, blocklist or vulnerability data ever go stale (no refresh in 10 days — i.e. an update silently failed), the daily report flags it and sends a phone alert with the one-line fix.
+- Add your own rule sources with `BLOCKLIST_EXTRA`/`BLOCKLIST_URLS` (DNS) or `sudo suricata-update enable-source <name>` then `sudo secbox ips update`.
 | Weekly, with the weekly job | **Vulnerability scan** (phone alert for new Critical/High; full report emailed; safe fixes applied if auto-fix is on) |
 
 ### Vulnerability scan (`secbox vulnscan`)
@@ -1021,7 +1043,7 @@ SecBox ships with an end-to-end test suite that runs against a live server:
 ```bash
 sudo bash tests/run-e2e.sh
 ```
-It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **131 checks** through the tunnels and removes everything afterwards:
+It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **136 checks** through the tunnels and removes everything afterwards:
 
 - **VPN:** tunnel, exit IP, IPv6 inside the tunnel, pre-shared keys
 - **DNS:** filtering (ads, Windows telemetry, threat intel), DNSSEC, Firefox/iCloud canaries, DoH hostnames

@@ -44,7 +44,7 @@ SMTP_BLOCK="${SMTP_BLOCK:-auto}"       # yes = VPN devices cannot send mail dire
 LOCK_CLOUD_USERS="${LOCK_CLOUD_USERS:-yes}"  # yes = disable unused default cloud logins (linuxuser/ubuntu)
 # =============================================================================
 
-SECBOX_VERSION="1.2.0"
+SECBOX_VERSION="1.3.0"
 WG_NET4_PREFIX="10.66.66"
 WG_NET6_PREFIX="fd42:42:42::"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
@@ -570,6 +570,32 @@ doh_cut_open() {
   return 0
 }
 
+cmd_threatintel() {
+  need_root threatintel; load_env; opts_only "" "$@"
+  local age; age() { local f=$1; [[ -e $f ]] && echo "$(( ( $(date +%s) - $(stat -c %Y "$f") ) / 3600 ))h ago" || echo "never"; }
+  echo "THREAT INTELLIGENCE  -  what SecBox learns from, and when it last updated"
+  echo "(SecBox is not an AI; it continuously pulls curated, reputable feeds. Nothing from a feed is ever run as a command.)"
+  echo
+  if [[ $IPS_MODE != off ]]; then
+    echo "Intrusion-prevention rules (Suricata):"
+    echo "  $(grep -c '^alert\|^drop' /var/lib/suricata/rules/suricata.rules 2>/dev/null || echo 0) rules ($(grep -c '^drop' /var/lib/suricata/rules/suricata.rules 2>/dev/null || echo 0) set to BLOCK), updated $(age /var/lib/suricata/rules/suricata.rules)"
+    suricata-update list-enabled-sources 2>/dev/null | grep -E '^[[:space:]]+-[[:space:]]' | sed 's/^ */    source: /'
+  else
+    echo "Intrusion-prevention rules: OFF (sudo secbox ips ips)"
+  fi
+  echo
+  echo "DNS blocklist (malware / phishing / ads / trackers / telemetry):"
+  echo "  $(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo '?') domains, level $PRIVACY_LEVEL, updated $(age "$UNBOUND_BLOCKLIST")"
+  echo
+  echo "Vulnerability data (this server):"
+  echo "  Ubuntu CVE/USN + CISA Known-Exploited, updated $(age "$VULN_DIR/feeds/cve.oval.xml.bz2")"
+  echo
+  echo "Encrypted-DNS bypass addresses: $(cat "$DOH_DIR/learned4" "$DOH_DIR/learned6" 2>/dev/null | wc -l) learned, refreshed $(age "$DOH_DIR/last-refresh")"
+  echo "OS security patches: automatic (apt), daily"
+  echo
+  echo "Schedule: rules + blocklist weekly, vulnerability + DoH + patches daily. You are alerted if any feed goes stale."
+}
+
 cmd_doh_refresh() {
   need_root doh-refresh; load_env
   [[ $# -eq 0 || ( $# -eq 1 && $1 == --quiet ) ]] || die "usage: secbox doh-refresh [--quiet]"
@@ -890,7 +916,9 @@ blocklist_urls() {
 protected_domains() { # names SecBox itself depends on; never blocked
   printf '%s\n' archive.ubuntu.com security.ubuntu.com ports.ubuntu.com esm.ubuntu.com \
     changelogs.ubuntu.com ntp.ubuntu.com motd.ubuntu.com api.snapcraft.io \
-    dns.quad9.net security.cloudflare-dns.com rules.emergingthreats.net openinfosecfoundation.org
+    dns.quad9.net security.cloudflare-dns.com rules.emergingthreats.net openinfosecfoundation.org \
+    sslbl.abuse.ch feodotracker.abuse.ch urlhaus.abuse.ch raw.githubusercontent.com \
+    security-metadata.canonical.com www.cisa.gov
   sed -E 's#^[a-z]+://##; s#[/:].*##' <<<"${NTFY_SERVER:-https://ntfy.sh}"
   local u; for u in $(blocklist_urls); do sed -E 's#^[a-z]+://##; s#[/:].*##' <<<"$u"; done
 }
@@ -1558,6 +1586,15 @@ cmd_daily() {
   banned=$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Total banned/{gsub(/[ \t]/,"",$2); print $2}')
   report+="SSH attackers banned (total): ${banned:-0}"$'\n'
   report+="Blocklist: $(cat "$STATE_DIR/blocklist-count" 2>/dev/null || echo '?') domains"$'\n'
+  local stale=""
+  [[ $IPS_MODE != off ]] && ! t_ipsfresh && stale+="threat-intel rules "
+  t_blfresh || stale+="DNS blocklist "
+  [[ -x $VULN ]] && ! t_vfeeds && stale+="vulnerability data "
+  if [[ -n $stale ]]; then
+    report+="THREAT-INTEL STALE (auto-update may have failed): $stale"$'\n'
+    notify "SecBox $(host): threat intelligence is out of date" high "warning,satellite" \
+      "These feeds have not refreshed: $stale"$'\n' "Fix: sudo secbox ips update ; sudo secbox blocklist-update ; sudo secbox vulnscan run --refresh"
+  fi
   if [[ $DOH_BLOCK == yes ]]; then
     cmd_doh_refresh --quiet >/dev/null 2>&1 || true
     report+="Encrypted-DNS providers blocked: $(cat "$DOH_DIR/learned4" "$DOH_DIR/learned6" 2>/dev/null | wc -l) learned addresses + fixed list"$'\n'
@@ -1714,7 +1751,8 @@ DATA FLOW & LEAK PREVENTION
   quarantine <device>     Cut a device's internet instantly (suspected leak/infection)
   release <device>        Restore a quarantined device
   privacy [standard|strict|max]   Tracker/telemetry blocking level
-  ips [status|alerts|update|ips|ids|off]   Intrusion prevention (Suricata)
+  ips [status|alerts|sources|update|ips|ids|off]   Intrusion prevention (Suricata)
+  threatintel             Show every threat-intel feed and when it last updated
   set <KEY> <value>       UPLOAD_ALERT_MB, AUTO_QUARANTINE, DOH_BLOCK, DNS_LOGGING, DATA_RETENTION_DAYS,
                           SMTP_BLOCK, MODULE_LOCK, VULN_AUTOFIX, BACKUP_EMAIL, RESEND_TO, RESEND_FROM
 
@@ -2176,13 +2214,37 @@ ips_alert_scan() { # notify about new serious IPS events since last scan
   notify "SecBox $(host): intrusion prevention events" high "shield,no_entry" "$msg"
 }
 
+# Reputable, free threat-intel rule sources kept enabled (maximum coverage). abuse.ch Feodo
+# C2 is BLOCKED (ips-drop.conf); the broader/noisier feeds only ALERT, so they widen detection
+# without blocking legitimate traffic. abuse.ch/urlhaus (suricata) is retired (HTTP 410) and its
+# coverage stays via the DNS blocklist, so it is explicitly disabled.
+IPS_SOURCES="et/open abuse.ch/feodotracker abuse.ch/sslbl-blacklist abuse.ch/sslbl-ja3 etnetera/aggressive aleksibovellan/nmap oisf/trafficid"
+ips_enable_sources() { # idempotent; safe to re-run
+  command -v suricata-update >/dev/null || return 0
+  suricata-update update-sources >/dev/null 2>&1 || true
+  local src
+  for src in $IPS_SOURCES; do suricata-update enable-source "$src" >/dev/null 2>&1 || warn "could not enable rule source $src"; done
+  suricata-update disable-source abuse.ch/urlhaus >/dev/null 2>&1 || true
+}
 ips_rules_update() { # [--offline]  (--offline: rebuild from the cached rule sources, no download)
   command -v suricata-update >/dev/null || { warn "suricata-update not installed"; return 1; }
   [[ -z ${1:-} || $1 == --offline ]] || die "usage: ips_rules_update [--offline]"
   if [[ $IPS_MODE == ips ]]; then cp /etc/secbox/ips-drop.conf /etc/suricata/drop.conf
   else : >/etc/suricata/drop.conf; fi
   write_doh_ips_rules || true
-  suricata-update --quiet ${1:-} --local "$IPS_DOH_RULES" --drop-conf /etc/suricata/drop.conf || return 1
+  local rules=/var/lib/suricata/rules/suricata.rules bak=""
+  [[ -f $rules ]] && { bak=$(mktemp); cp "$rules" "$bak"; }
+  # One source being unreachable must not wipe the ruleset: suricata-update keeps the last
+  # good copy of each source, so a partial failure still produces a full merged file.
+  suricata-update --quiet ${1:-} --local "$IPS_DOH_RULES" --drop-conf /etc/suricata/drop.conf || warn "some rule sources failed; using last good copy"
+  # Validate the merged ruleset loads before handing it to the live engine; roll back if not.
+  if ! timeout 120 suricata -T -c /etc/suricata/suricata.yaml -S "$rules" >/dev/null 2>&1; then
+    warn "new ruleset failed validation"
+    [[ -n $bak ]] && { cp "$bak" "$rules"; rm -f "$bak"; warn "kept the previous ruleset"; return 1; }
+    rm -f "$bak"; return 1
+  fi
+  rm -f "$bak"
+  date -u '+%F %T UTC' >"$STATE_DIR/ips-rules-updated"
   systemctl reload secbox-ips 2>/dev/null || systemctl restart secbox-ips
 }
 
@@ -2194,20 +2256,24 @@ cmd_ips() {
       systemctl is-active secbox-ips 2>/dev/null | sed 's/^/Engine: /' || true
       [[ -f /var/lib/suricata/rules/suricata.rules ]] && \
         echo "Rules loaded: $(grep -c '^alert\|^drop' /var/lib/suricata/rules/suricata.rules) (blocking: $(grep -c '^drop' /var/lib/suricata/rules/suricata.rules))"
-      echo "Last 24h events: $(ips_alerts 24 | wc -l)" ;;
+      echo "Last 24h events: $(ips_alerts 24 | wc -l)"
+      echo "Rule sources: $(suricata-update list-enabled-sources 2>/dev/null | grep -cE '^\s+-\s') enabled (ET Open + abuse.ch + community)"
+      echo "Rules updated: $(cat "$STATE_DIR/ips-rules-updated" 2>/dev/null || echo 'see weekly job')" ;;
+    sources) echo "Enabled threat-intel rule sources:"; suricata-update list-enabled-sources 2>/dev/null | grep -E '^\s+-\s' | sed 's/^/ /'
+             echo; echo "Re-apply the SecBox set and refresh: sudo secbox ips update" ;;
     alerts) local h=${2:-24}; ips_alerts "$h" | tail -50 | while read -r l; do
               ip=$(vpn_side "$(awk '{print $4}' <<<"$l")" "$(awk '{print $6}' <<<"$l" | sed 's/:[0-9]*$//')"); echo "$(ip_to_dev "$ip") | $l"; done ;;
-    update) info "Updating threat signatures (Emerging Threats Open)..."; ips_rules_update && info "Rules updated and reloaded." ;;
+    update) info "Updating threat signatures (ET Open + abuse.ch + community feeds)..."; ips_enable_sources; ips_rules_update && info "Rules updated and reloaded." ;;
     ips|ids|off)
       if [[ $1 != off ]]; then
         command -v suricata >/dev/null || die "Suricata is not installed (needs a server with 2 GB+ RAM). Re-run the installer after upgrading the plan."
       fi
       set_env IPS_MODE "$1"; load_env
       if [[ $1 == off ]]; then systemctl disable --now secbox-ips >/dev/null 2>&1 || true
-      else systemctl enable secbox-ips >/dev/null 2>&1; ips_rules_update || warn "rule update failed"; systemctl restart secbox-ips; fi
+      else systemctl enable secbox-ips >/dev/null 2>&1; ips_enable_sources; ips_rules_update || warn "rule update failed"; systemctl restart secbox-ips; fi
       cmd_firewall --quiet
       info "Intrusion prevention set to: $1" ;;
-    *) die "usage: secbox ips status|alerts [hours]|update|ips|ids|off" ;;
+    *) die "usage: secbox ips status|alerts [hours]|sources|update|ips|ids|off" ;;
   esac
 }
 
@@ -2317,6 +2383,8 @@ t_doh()     { # the rule exists AND a real browser DoH address is in the set AND
 }
 t_vuln()    { [[ -x $VULN && -n $(find "$VULN_DIR/history" -name '*.json' -mtime -8 2>/dev/null | head -1) ]]; }
 t_vfeeds()  { [[ -n $(find "$VULN_DIR/feeds/cve.oval.xml.bz2" -mtime -3 2>/dev/null) && -n $(find "$VULN_DIR/feeds/kev.json" -mtime -3 2>/dev/null) ]]; }
+t_ipsfresh(){ [[ -n $(find /var/lib/suricata/rules/suricata.rules -mtime -10 2>/dev/null) ]]; }  # weekly update + grace
+t_blfresh() { [[ -n $(find "$UNBOUND_BLOCKLIST" -mtime -10 2>/dev/null) ]]; }
 t_sshaudit(){ command -v ssh-audit >/dev/null; }
 t_autofix() { [[ ${VULN_AUTOFIX:-off} != safe || ! -f $VULN_AUTOFIX_PAUSED ]]; }   # paused = a fix failed QA
 t_dohips()  { # every DoH name is also blocked by server name in the live IPS rules (catches unlisted addresses)
@@ -2394,6 +2462,8 @@ cmd_selftest() {
     st_check "hourly upload monitor scheduled" t_flowg
     [[ $DNS_LOGGING == yes ]] && st_check "per-device DNS activity being recorded" t_dnslog
     [[ $IPS_MODE != off ]] && st_check "intrusion prevention inspecting traffic ($IPS_MODE)" t_ips
+    [[ $IPS_MODE != off ]] && st_check "threat-intel rules refreshed in the last 10 days" t_ipsfresh
+    st_check "DNS blocklist refreshed in the last 10 days" t_blfresh
     echo "Vulnerability scanning"
     st_check "vulnerability scan ran in the last 8 days (weekly)" t_vuln
     st_check "vulnerability data (Ubuntu OVAL, CISA KEV) under 3 days old" t_vfeeds
@@ -3009,6 +3079,7 @@ main() {
     ssh-vpn-only)     cmd_ssh_vpn_only "$@" ;;
     isolation)        cmd_isolation "$@" ;;
     blocklist-update) cmd_blocklist_update "$@" ;;
+    threatintel|threat-intel) cmd_threatintel "$@" ;;
     doh-refresh)      cmd_doh_refresh "$@" ;;
     vulnscan)         cmd_vulnscan "$@" ;;
     email)            cmd_email "$@" ;;
@@ -3592,6 +3663,7 @@ menu_data() {
       level    "Tracker & telemetry blocking level      [now: ${lvl:-?}]" \
       ipsmode  "Intrusion prevention (Suricata)         [now: ${ips:-off}]" \
       ipsalert "Intrusion-prevention events" \
+      intel    "Threat intelligence: feeds & when they last updated" \
       thresh   "Upload alert threshold                  [now: ${thr:-500} MB/hour]" \
       autoq    "Auto-quarantine on suspicious upload    [now: ${aq:-no}]" \
       doh      "Block encrypted-DNS bypass (DoH/DoT)    [now: ${doh:-yes}]" \
@@ -3627,6 +3699,7 @@ menu_data() {
                   off "Off") || continue
                run_term "$SB" ips "$v" ;;
       ipsalert) show_cmd "Intrusion-prevention events (24h)" "$SB" ips alerts 24 ;;
+      intel)   show_cmd "Threat intelligence" "$SB" threatintel ;;
       thresh)  v=$(input "Alert when a device uploads more than this many MB in one hour:" "${thr:-500}") || continue
                show_cmd "Setting" "$SB" set UPLOAD_ALERT_MB "$v" ;;
       autoq)   if [[ $aq == yes ]]; then ask "Turn OFF automatic quarantine? (you'll still get alerts)" && show_cmd "Setting" "$SB" set AUTO_QUARANTINE no
@@ -6393,7 +6466,9 @@ printf 'nfnetlink_queue\nnft_queue\n' >/etc/modules-load.d/secbox.conf
 modprobe nfnetlink_queue 2>/dev/null || true; modprobe nft_queue 2>/dev/null || true
 if [[ $IPS_MODE != off ]] && command -v suricata >/dev/null; then
   cat >/etc/secbox/ips-drop.conf <<'EOF'
-# SecBox: these Emerging Threats categories are BLOCKED (everything else only alerts)
+# SecBox: these high-confidence categories are BLOCKED (everything else only alerts).
+# Broader/noisier feeds (abuse.ch SSL/JA3, etnetera, nmap, trafficid) deliberately alert
+# only, so wider detection never blocks legitimate traffic.
 group:emerging-malware.rules
 group:emerging-mobile_malware.rules
 group:emerging-coinminer.rules
@@ -6403,6 +6478,7 @@ group:botcc.rules
 group:botcc.portgrouped.rules
 group:compromised.rules
 group:drop.rules
+re:Feodo Tracker
 EOF
   systemctl disable --now suricata >/dev/null 2>&1 || true
   cat >/etc/systemd/system/secbox-ips.service <<EOF

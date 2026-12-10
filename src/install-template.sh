@@ -44,7 +44,7 @@ SMTP_BLOCK="${SMTP_BLOCK:-auto}"       # yes = VPN devices cannot send mail dire
 LOCK_CLOUD_USERS="${LOCK_CLOUD_USERS:-yes}"  # yes = disable unused default cloud logins (linuxuser/ubuntu)
 # =============================================================================
 
-SECBOX_VERSION="1.2.0"
+SECBOX_VERSION="1.3.0"
 WG_NET4_PREFIX="10.66.66"
 WG_NET6_PREFIX="fd42:42:42::"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
@@ -651,7 +651,9 @@ printf 'nfnetlink_queue\nnft_queue\n' >/etc/modules-load.d/secbox.conf
 modprobe nfnetlink_queue 2>/dev/null || true; modprobe nft_queue 2>/dev/null || true
 if [[ $IPS_MODE != off ]] && command -v suricata >/dev/null; then
   cat >/etc/secbox/ips-drop.conf <<'EOF'
-# SecBox: these Emerging Threats categories are BLOCKED (everything else only alerts)
+# SecBox: these high-confidence categories are BLOCKED (everything else only alerts).
+# Broader/noisier feeds (abuse.ch SSL/JA3, etnetera, nmap, trafficid) deliberately alert
+# only, so wider detection never blocks legitimate traffic.
 group:emerging-malware.rules
 group:emerging-mobile_malware.rules
 group:emerging-coinminer.rules
@@ -661,6 +663,7 @@ group:botcc.rules
 group:botcc.portgrouped.rules
 group:compromised.rules
 group:drop.rules
+re:Feodo Tracker
 EOF
   systemctl disable --now suricata >/dev/null 2>&1 || true
   cat >/etc/systemd/system/secbox-ips.service <<EOF
