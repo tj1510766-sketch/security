@@ -43,14 +43,13 @@
 <p>And our public signing key, below.</p>
 <h2>Our public signing key</h2>
 <p>Key fingerprint (also printed in every report):</p>
-<pre>[PASTE THE FINGERPRINT FROM: sudo secbox gap pubkey]</pre>
+<pre>056ae321d5ecb5a379c4932d6e24cfcb72af318039f6f1adf31c8b597b3c9a69</pre>
 <p><a href="/secbox-report-signing.pub.pem" download>Download the public key</a> (<code>secbox-report-signing.pub.pem</code>)</p>
 <h2>Check the report</h2>
 <p>On Mac or Linux, open a terminal in the folder with the files and run:</p>
 <pre>sha256sum -c SBX-2026-0001.pdf.sha256
-openssl dgst -sha256 -verify secbox-report-signing.pub.pem -signature SBX-2026-0001.pdf.sig SBX-2026-0001.pdf</pre>
-<p>You should see <code>OK</code> and <code>Verified OK</code>. On Windows, use the same <code>openssl</code> command in PowerShell if OpenSSL is installed, or ask us to verify it with you.</p>
-<p>[Check these commands match the exact verification steps printed in your reports, and update them if needed.]</p>
+openssl pkeyutl -verify -pubin -inkey secbox-report-signing.pub.pem -rawin -in SBX-2026-0001.pdf -sigfile SBX-2026-0001.pdf.sig</pre>
+<p>You should see <code>SBX-2026-0001.pdf: OK</code> and <code>Signature Verified Successfully</code>. The key is ed25519, so verification uses <code>openssl pkeyutl -rawin</code> (not <code>openssl dgst</code>) — these are the exact steps printed in every report. On Windows, run the same commands in PowerShell if OpenSSL is installed, or ask us to verify it with you.</p>
 <h2>If verification fails</h2>
 <p>The file has been changed since we issued it, or it didn't come from us. Don't rely on it, and contact us at <a href="mailto:[hello@yourdomain.com.au]">[hello@yourdomain.com.au]</a> with the report number.</p>
 </div>
