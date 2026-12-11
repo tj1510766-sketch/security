@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Verify a SecBox report</title>
+<meta name="description" content="How to check that a SecBox Essential Eight report is genuine and unchanged.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&amp;family=Space+Grotesk:wght@500;700&amp;display=swap">
+<link rel="stylesheet" href="/styles.css">
+<meta property="og:title" content="Verify a SecBox report">
+<meta property="og:description" content="How to check that a SecBox Essential Eight report is genuine and unchanged.">
+<meta property="og:type" content="website">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="logo" href="/" aria-label="secbox home">secb<svg viewBox="0 0 40 40" aria-hidden="true"><rect x="1" y="1" width="38" height="38" rx="10" fill="#14A37F"/><circle cx="20" cy="16" r="5" fill="#FFFFFF"/><path d="M17.5 19 L22.5 19 L24 30 L16 30 Z" fill="#FFFFFF"/></svg>x</a>
+<nav class="nav" aria-label="Main">
+<a href="/#gap-assessment">Gap assessment</a>
+<a href="/#services">Services</a>
+<a href="/#how-it-works">How it works</a>
+<a href="/#faq">FAQ</a>
+<a class="btn btn-primary btn-small" href="/#contact">Free health check</a>
+</nav>
+</div>
+</header>
+<main id="main" class="page">
+<div class="wrap">
+<p class="eyebrow">Report verification</p>
+<h1>Verify a SecBox report</h1>
+<p class="lead">Every SecBox report is numbered and digitally signed. Anyone can check that a report is genuine and hasn't been changed, without contacting us.</p>
+<h2>What you need</h2>
+<p>The three files issued together:</p>
+<ul>
+<li>the report PDF, e.g. <code>SBX-2026-0001.pdf</code></li>
+<li>its checksum file, <code>SBX-2026-0001.pdf.sha256</code></li>
+<li>its signature file, <code>SBX-2026-0001.pdf.sig</code></li>
+</ul>
+<p>And our public signing key, below.</p>
+<h2>Our public signing key</h2>
+<p>Key fingerprint (also printed in every report):</p>
+<pre>[PASTE THE FINGERPRINT FROM: sudo secbox gap pubkey]</pre>
+<p><a href="/secbox-report-signing.pub.pem" download>Download the public key</a> (<code>secbox-report-signing.pub.pem</code>)</p>
+<h2>Check the report</h2>
+<p>On Mac or Linux, open a terminal in the folder with the files and run:</p>
+<pre>sha256sum -c SBX-2026-0001.pdf.sha256
+openssl dgst -sha256 -verify secbox-report-signing.pub.pem -signature SBX-2026-0001.pdf.sig SBX-2026-0001.pdf</pre>
+<p>You should see <code>OK</code> and <code>Verified OK</code>. On Windows, use the same <code>openssl</code> command in PowerShell if OpenSSL is installed, or ask us to verify it with you.</p>
+<p>[Check these commands match the exact verification steps printed in your reports, and update them if needed.]</p>
+<h2>If verification fails</h2>
+<p>The file has been changed since we issued it, or it didn't come from us. Don't rely on it, and contact us at <a href="mailto:[hello@yourdomain.com.au]">[hello@yourdomain.com.au]</a> with the report number.</p>
+</div>
+</main>
+<footer class="site-footer">
+<div class="wrap">
+<div>
+<a class="logo logo--light" href="/" aria-label="secbox home">secb<svg viewBox="0 0 40 40" aria-hidden="true"><rect x="1" y="1" width="38" height="38" rx="10" fill="#14A37F"/><circle cx="20" cy="16" r="5" fill="#0B1F33"/><path d="M17.5 19 L22.5 19 L24 30 L16 30 Z" fill="#0B1F33"/></svg>x</a>
+<p class="small">Cyber security and Essential Eight assessments for Brisbane small businesses.</p>
+<p class="small">[Your business name] · ABN [00 000 000 000]<br>[Suburb], Brisbane QLD</p>
+</div>
+<div>
+<p><strong>Services</strong></p>
+<ul>
+<li><a href="/#gap-assessment">Essential Eight gap assessment</a></li>
+<li><a href="/#services">Protect plans</a></li>
+<li><a href="/#contact">Free health check</a></li>
+</ul>
+</div>
+<div>
+<p><strong>Contact</strong></p>
+<ul>
+<li><a href="mailto:[hello@yourdomain.com.au]">[hello@yourdomain.com.au]</a></li>
+<li><a href="tel:[+61400000000]">[0400 000 000]</a></li>
+<li><a href="/verify.html">Verify a report</a></li>
+<li><a href="/privacy.html">Privacy</a></li>
+</ul>
+</div>
+<p class="fineprint">Essential Eight assessments are self-assessments reviewed by a consultant against the ASD Essential Eight Maturity Model (November 2023) at Maturity Level One. They are not an audit or certification. No security service can guarantee that a business won't be attacked; our services reduce your risk and show you where you stand. All prices in AUD.</p>
+</div>
+</footer>
+</body>
+</html>

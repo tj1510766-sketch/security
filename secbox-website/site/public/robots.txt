@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+Disallow: /thanks.html
+Disallow: /form-error.html
+
+Sitemap: https://[www.yourdomain.com.au]/sitemap.xml
