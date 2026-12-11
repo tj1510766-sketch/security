@@ -37,6 +37,8 @@ UPLOAD_ALERT_MB="${UPLOAD_ALERT_MB:-500}"   # alert if a device uploads more tha
 AUTO_QUARANTINE="${AUTO_QUARANTINE:-no}"    # yes = cut a device off automatically on suspicious upload
 DOH_BLOCK="${DOH_BLOCK:-yes}"          # stop apps bypassing SecBox with their own encrypted DNS
 DNS_LOGGING="${DNS_LOGGING:-yes}"      # record which services each device contacts (for reports)
+SAFESEARCH="${SAFESEARCH:-on}"         # force SafeSearch/Restricted Mode at the DNS (Google, Bing, YouTube, DuckDuckGo)
+YOUTUBE_RESTRICT="${YOUTUBE_RESTRICT:-strict}"  # YouTube Restricted Mode level when SAFESEARCH is on (strict|moderate)
 DATA_RETENTION_DAYS="${DATA_RETENTION_DAYS:-1}"  # days of per-device activity logs to keep, then auto-delete
 UPLOAD_BASELINE_DAYS="${UPLOAD_BASELINE_DAYS:-14}"  # days of per-device byte totals (no destinations) kept for the upload-anomaly baseline
 GAP_PORT="${GAP_PORT:-8695}"           # gap-assessment form port (VPN-only)
@@ -55,7 +57,7 @@ SMTP_BLOCK="${SMTP_BLOCK:-auto}"       # yes = VPN devices cannot send mail dire
 LOCK_CLOUD_USERS="${LOCK_CLOUD_USERS:-yes}"  # yes = disable unused default cloud logins (linuxuser/ubuntu)
 # =============================================================================
 
-SECBOX_VERSION="1.4.1"
+SECBOX_VERSION="1.5.0"
 WG_NET4_PREFIX="10.66.66"
 WG_NET6_PREFIX="fd42:42:42::"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
@@ -330,6 +332,8 @@ DOH_BLOCK="$DOH_BLOCK"
 UPLOAD_ALERT_MB="$UPLOAD_ALERT_MB"
 AUTO_QUARANTINE="$AUTO_QUARANTINE"
 DNS_LOGGING="$DNS_LOGGING"
+SAFESEARCH="$SAFESEARCH"
+YOUTUBE_RESTRICT="$YOUTUBE_RESTRICT"
 DATA_RETENTION_DAYS="$DATA_RETENTION_DAYS"
 UPLOAD_BASELINE_DAYS="$UPLOAD_BASELINE_DAYS"
 GAP_PORT="$GAP_PORT"
@@ -469,6 +473,8 @@ install -d /etc/unbound/unbound.conf.d
 # 'secbox doh-refresh' below; refused so browsers fall back to SecBox DNS.
 [[ -f /etc/unbound/secbox-doh.conf ]] || echo "server:" >/etc/unbound/secbox-doh.conf
 chmod 644 /etc/unbound/secbox-doh.conf
+[[ -f /etc/unbound/secbox-safesearch.conf ]] || echo "server:" >/etc/unbound/secbox-safesearch.conf
+chmod 644 /etc/unbound/secbox-safesearch.conf
 cat >/etc/unbound/secbox-policy.conf <<'EOF'
 # SecBox policy: tell browsers/OSes not to bypass this resolver
 server:
@@ -550,6 +556,7 @@ forward-zone:
 include: "/etc/unbound/secbox-blocklist.conf"
 include: "/etc/unbound/secbox-policy.conf"
 include: "/etc/unbound/secbox-doh.conf"
+include: "/etc/unbound/secbox-safesearch.conf"
 EOF
 install -d /etc/systemd/system/unbound.service.d
 printf '[Unit]\nAfter=wg-quick@wg0.service\nWants=wg-quick@wg0.service\n[Service]\nRestart=on-failure\nRestartSec=5\n' \
@@ -574,6 +581,7 @@ if [[ -z $(dig +short +time=5 +tries=2 @127.0.0.1 archive.ubuntu.com A || true) 
   echo "WARNING: the private DNS resolver is not answering yet. Check: journalctl -u unbound"
 fi
 /usr/local/sbin/secbox set DNS_LOGGING "$DNS_LOGGING" >/dev/null || echo "WARNING: could not apply DNS logging setting"
+/usr/local/sbin/secbox set SAFESEARCH "$SAFESEARCH" >/dev/null || echo "WARNING: could not apply enforced SafeSearch"
 /usr/local/sbin/secbox blocklist-update || echo "Blocklist download failed for now; it retries weekly (run: sudo secbox blocklist-update)"
 /usr/local/sbin/secbox doh-refresh --quiet || echo "Encrypted-DNS provider lookup failed for now; it retries daily (run: sudo secbox doh-refresh)"
 
@@ -779,6 +787,7 @@ group:emerging-mobile_malware.rules
 group:emerging-coinminer.rules
 group:emerging-phishing.rules
 group:emerging-exploit_kit.rules
+group:emerging-adware_pup.rules
 group:botcc.rules
 group:botcc.portgrouped.rules
 group:compromised.rules

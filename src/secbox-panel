@@ -445,6 +445,7 @@ menu_review() {
     c=$(menu "Find and fix weak spots on your devices (manual check with step-by-step fixes)." \
       review   "Security review of a device (checklist + fix list)" \
       privacy  "Privacy review: stop apps taking more data than they need" \
+      lockdown "Browser lockdown pack (SafeSearch, extension & search-engine lock)" \
       overview "Overview: scores for all devices" \
       report   "Show a device's last fix list" \
       guide    "How to check a device for known vulnerabilities" \
@@ -452,6 +453,8 @@ menu_review() {
     case $c in
       review)   review_device security ;;
       privacy)  review_device privacy ;;
+      lockdown) local n; n=$(pick_device "Build a browser lockdown pack for:" other) || continue
+                show_cmd "Browser lockdown pack: $n" "$SB" lockdown "$n" ;;
       overview) fleet_overview ;;
       report)   local n; n=$(pick_device "Fix list for:" other) || continue
                 local tmp; tmp=$(mktemp); { device_report "$n" security; echo; echo "--------------------------------------------"; echo; device_report "$n" privacy; } >"$tmp"

@@ -38,7 +38,7 @@ Only download SecBox from this repository's [Releases](https://github.com/tj1510
 6. [Lock down admin access (VPN-only SSH, MFA)](#6-lock-down-admin-access)
 7. [The control panel](#7-the-control-panel)
 8. [Data & leak protection](#8-data--leak-protection)
-    - [How little SecBox keeps (data minimisation)](#how-little-secbox-keeps-data-minimisation)
+    - [How little SecBox keeps (data minimisation)](#how-little-secbox-keeps-data-minimisation) · [SafeSearch, hijacker protection and browser lockdown](#81-safesearch-hijacker-protection-and-browser-lockdown)
 9. [Self-protection](#9-self-protection)
 10. [Essential Eight (ACSC)](#10-essential-eight-acsc)
     - [Paid "gap assessment" for clients](#103-paid-gap-assessment-for-clients-sudo-secbox-gap)
@@ -379,6 +379,29 @@ sudo secbox traffic <device> 24   # a device's look-ups; few or none while it is
 - Some streaming services and banks block data-centre IPs. Use the WireGuard app's **Excluded applications** (Android), or pause the VPN briefly.
 - Per-device activity is stored on *your* server, readable only by root, and kept just **1 day** by default (`DATA_RETENTION_DAYS`), then auto-deleted. Turn site logging off entirely with `sudo secbox set DNS_LOGGING no`, or wipe now with `sudo secbox purge-logs`. See "How little SecBox keeps" above.
 
+### 8.1 SafeSearch, hijacker protection and browser lockdown
+
+SecBox enforces safe browsing for **every device on the VPN**, and gives you an extra pack to lock the browser itself.
+
+**Enforced SafeSearch (on by default, at the gateway).** SecBox rewrites each search engine's address to its official SafeSearch endpoint in the private DNS, so adult and unsafe results are filtered for Google, Bing, YouTube and DuckDuckGo — on *any* device (Windows, Mac, phone, tablet, smart TV) with **no per-device setup**. It touches only the search hostnames; Gmail, Drive and the rest are untouched.
+
+```bash
+sudo secbox set SAFESEARCH on            # default; off to disable
+sudo secbox set YOUTUBE_RESTRICT strict  # or moderate
+```
+
+Verified against each provider's own documentation (`www.google.<tld>` → `forcesafesearch.google.com`, `www.bing.com` → `strict.bing.com`, YouTube → `restrict[moderate].youtube.com`, DuckDuckGo → `safe.duckduckgo.com`). The daily report confirms it is active, and `sudo secbox selftest` checks it is answering.
+
+**Hijacker and fake-search protection.** The DNS blocklist includes a fake-store/scam/rip-off list (browser-hijacker and counterfeit-shop domains) at every privacy level. When intrusion prevention is on, SecBox also **blocks** adware/PUP (potentially-unwanted-program) signatures, and the hourly guard raises a **"possible browser hijacker on *device*"** alert if one device trips several of them in an hour — a sign of a rogue extension or search redirector. The alert tells you to check that device and apply the lockdown pack.
+
+**Browser lockdown pack (`sudo secbox lockdown [device]`).** Builds a small pack you copy to a Windows or Apple device to lock the browser down so a hijacker (or a user) can't quietly undo the protection:
+
+- **Windows (Chrome + Edge):** `apply.ps1` (run as admin) sets machine policies — force SafeSearch, turn **off** the browser's own DoH, lock the default search engine, block all extensions except an allowlist, enable Safe Browsing / SmartScreen + block PUAs — then turns on Microsoft Defender PUA protection. `verify.ps1` reports what's in force; `undo.reg` reverses it.
+- **Apple (macOS / iOS):** a `.mobileconfig` that turns on Apple's built-in adult-content filter (which forces SafeSearch system-wide).
+- `sudo secbox lockdown verify` (or `windows` / `mac`) prints just that part.
+
+The pack's `README.txt` includes an **honest applicability table**. Checked against Microsoft's and Google's documentation: **Chrome applies every policy on any Windows PC**; **Edge** applies SafeSearch, DoH-off and extension control on a standalone/Home PC, but **ignores** three policies unless the PC is *managed* (domain-joined, Microsoft Entra-joined, or MDM-enrolled): SmartScreen on/PUA-block and the default-search-engine lock. SecBox covers the gap on standalone PCs — the gateway still forces SafeSearch, `apply.ps1` enables Defender PUA protection (works on any Windows), and Edge SmartScreen is on by default. The pack never claims a policy is in force when it isn't; `verify.ps1` and `edge://policy` / `chrome://policy` are the ground truth.
+
 ---
 
 ## 9. Self-protection
@@ -581,6 +604,7 @@ Assessment data is kept in `/var/lib/secbox-gap/<client>/` (root and the sandbox
 | **system programs modified** | Installed programs differ from Ubuntu's originals (debsums) | Check whether you installed anything manually; otherwise treat as compromised |
 | **protected domain not blocked: …** (in the log / blocklist-update output) | A blocklist tried to block a name SecBox needs (Ubuntu updates, its DNS upstreams, rule and list sources, the phone-alert server). It was skipped on purpose, so a bad or poisoned list can't cut the server off. | Nothing. If a list keeps doing this, remove that source from `BLOCKLIST_EXTRA` |
 | **… is bypassing SecBox DNS** | A device tried encrypted DNS (DoH) to a public resolver (*blocked*), its encrypted DNS got through (*leaked*), it resolves most names privately (*hidden look-ups*), or it sent lots of traffic with no look-ups through SecBox. Usually a browser's "secure DNS" setting or an antivirus feature such as Avast *Real Site*. | Turn off "Use secure DNS" / "DNS over HTTPS" in that device's browser (Chrome/Edge: Settings → Privacy → Security; Firefox: Settings → Privacy → DNS over HTTPS = Off). `sudo secbox doh-refresh` blocks newly seen provider addresses. |
+| **possible browser hijacker on *device*** | That device tripped several adware/PUP (potentially-unwanted-program) signatures in an hour — a sign of a browser hijacker or fake-search redirector. SecBox blocked them. | On that device, remove unknown browser extensions and reset the default search engine, then apply the hardening pack: `sudo secbox lockdown <device>`. |
 | **email reports FAILING** / **working again** | Resend refused or couldn't be reached / recovered | `sudo secbox email status`, `sudo secbox email test`. A refused key: create a new one and `sudo secbox email key` |
 | **encrypted-DNS block list changed** | The daily refresh learned new addresses for DoH providers and blocked them | Nothing |
 | **new vulnerabilities** | The weekly scan found new Critical or High findings on this server | `sudo secbox vulnscan report`, then fix: `sudo secbox vulnscan fix <id>` (add `--dry-run` first to see the change) |
@@ -617,12 +641,12 @@ Threat signatures (Suricata) and blocklists update weekly. The automatic schedul
 | When | What |
 |---|---|
 | Every 15 minutes | Health check: services, firewall, DNS, tamper detection, rogue VPN peers, watchdog, live SSH/kernel settings |
-| Hourly | Upload & leak monitor, intrusion-prevention alert scan |
+| Hourly | Upload & leak monitor, intrusion-prevention alert scan, browser-hijacker guard |
 | Daily, about 5 am Brisbane | File integrity (AIDE), sealed-journal verification, encrypted backup, patch window and OS-support checks, inactive admins, **daily report** |
 | Weekly, Monday about 2 am Brisbane | Blocklist refresh, threat-signature update, Lynis audit, **backup restore test**, **Essential Eight gateway report**, debsums program check |
 | Weekly, with the weekly job | **Vulnerability scan** (phone alert for new Critical/High; full report emailed; safe fixes applied if auto-fix is on) |
 | Daily | Automatic security patches; reboot at 3:30 am Brisbane only if needed |
-| Daily, with the daily report | Encrypted-DNS provider addresses refreshed; security updates near their deadline flagged |
+| Daily, with the daily report | Encrypted-DNS provider addresses refreshed; enforced SafeSearch re-asserted and confirmed; security updates near their deadline flagged |
 
 ### Threat intelligence — always up to date (not AI)
 
@@ -968,7 +992,7 @@ All commands run as `sudo secbox <command>`.
 | `allow <domain>` / `block <domain>` | Never block / always block a domain |
 | `privacy standard\|strict\|max` | Tracker and telemetry blocking level |
 | `ips status\|alerts [hours]\|update\|ips\|ids\|off` | Intrusion prevention |
-| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `UPLOAD_BASELINE_DAYS`, `CT_LIMIT_PER_DEVICE`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SMTP_BLOCK`, `MODULE_LOCK`, `VULN_AUTOFIX`, `BACKUP_EMAIL`, `DATA_RETENTION_DAYS`, `GAP_EMAIL`, `GAP_VERIFY_URL`, `GAP_PAY_URL`, `RESEND_TO`, `RESEND_FROM` |
+| `set <KEY> <value>` | `UPLOAD_ALERT_MB`, `UPLOAD_BASELINE_DAYS`, `CT_LIMIT_PER_DEVICE`, `AUTO_QUARANTINE`, `DOH_BLOCK`, `DNS_LOGGING`, `SAFESEARCH`, `YOUTUBE_RESTRICT`, `SMTP_BLOCK`, `MODULE_LOCK`, `VULN_AUTOFIX`, `BACKUP_EMAIL`, `DATA_RETENTION_DAYS`, `GAP_EMAIL`, `GAP_VERIFY_URL`, `GAP_PAY_URL`, `RESEND_TO`, `RESEND_FROM` |
 | `forget <device>\|--all` | Delete stored activity for a device (or all devices) now |
 | `purge-logs [--all]` | Wipe all connection/DNS logs now (`--all` also wipes the system journal) |
 | `vulnscan run [--refresh]` | Scan this server (read-only); `--refresh` forces a new vulnerability-data download |
@@ -980,6 +1004,7 @@ All commands run as `sudo secbox <command>`.
 | `email status\|key\|test` | Email reports through Resend: show state and last result, store the API key (hidden), send a test |
 | `backup --email` | Email the newest encrypted backup now (offsite copy) |
 | `doh-refresh` | Re-learn encrypted-DNS provider addresses and block them (runs daily) |
+| `lockdown [device]` | Build a browser-hardening pack (SafeSearch, no browser DoH, extension & search-engine lock) for Windows/Mac; add `verify`, `windows` or `mac` for one part |
 
 **Data flow**
 | Command | Does |
@@ -1051,6 +1076,8 @@ Set these in the SETTINGS block at the top of `secbox-install.sh`, or as environ
 | `VULN_AUTOFIX` | `off` | `safe` = apply safe vulnerability fixes automatically (same as `vulnscan autofix on`). There is no mode for risky fixes. |
 | `RESEND_TO` / `RESEND_FROM` | *(empty)* / `onboarding@resend.dev` | Email reports: recipients (up to 5, comma-separated) and sender |
 | `DNS_LOGGING` | `yes` | Record which services each device contacts |
+| `SAFESEARCH` | `on` | Force SafeSearch/Restricted Mode at the DNS for every device (Google, Bing, YouTube, DuckDuckGo) |
+| `YOUTUBE_RESTRICT` | `strict` | YouTube Restricted Mode level when `SAFESEARCH` is on (`strict` or `moderate`) |
 | `BLOCKLIST_EXTRA` | *(empty)* | Extra blocklist URLs |
 | `MODULE_LOCK` | `yes` | Lock kernel module loading after boot |
 | `SMTP_BLOCK` | `yes` | Devices can't send mail directly on port 25 |
@@ -1094,7 +1121,7 @@ SecBox ships with an end-to-end test suite that runs against a live server:
 ```bash
 sudo bash tests/run-e2e.sh
 ```
-It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **138 checks** through the tunnels and removes everything afterwards:
+It creates two **simulated devices**: network namespaces running real WireGuard clients that connect to the public endpoint on UDP 443, exactly like phones. It then runs **155 checks** through the tunnels and removes everything afterwards:
 
 - **VPN:** tunnel, exit IP, IPv6 inside the tunnel, pre-shared keys
 - **DNS:** filtering (ads, Windows telemetry, threat intel), DNSSEC, Firefox/iCloud canaries, DoH hostnames
@@ -1103,6 +1130,7 @@ It creates two **simulated devices**: network namespaces running real WireGuard 
 - **Device controls:** quarantine and release, allow and block, SMTP blocked while 587 works
 - **Suricata:** detection *and* blocking (a real trojan-signature request is dropped); alerts name the right device
 - **Monitoring:** per-device monitoring, upload guard
+- **Browser protection:** enforced SafeSearch through the tunnel (Google/Bing/YouTube/DuckDuckGo rewritten, Gmail untouched), the fake-store/scam list and adware-PUP blocking active, a simulated hijacker raises the per-device alert, and the browser lockdown pack builds with a valid Apple profile, CRLF registry policy and the managed-vs-standalone caveats
 - **SSH:** password and root refused, weak ciphers and key exchange refused, post-quantum key exchange, fail2ban, `ssh-vpn-only` with auto-revert
 - **Backups:** encrypted backups, restore test, **refusal of a malicious backup**
 - **Simulated intruders:** planted SSH key, cron job, startup service, SUID shell, `ld.so.preload` hook. All are detected.

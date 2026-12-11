@@ -89,6 +89,15 @@ if [[ -n $EXIP && $IPS_MODE == ips ]]; then
   rm -f /var/lib/secbox/traffic/testa.bypass-hidden
 fi
 
+echo "== 3c. Enforced SafeSearch (from a device, through the VPN)"
+ss_cname() { $A dig +short +time=3 +tries=1 CNAME "$1" 2>/dev/null | head -1; }
+[[ $(ss_cname www.google.com)    == forcesafesearch.google.com. ]] && ok "Google SafeSearch forced (www.google.com -> forcesafesearch)" || bad "Google SafeSearch"
+[[ $(ss_cname www.google.com.au) == forcesafesearch.google.com. ]] && ok "Google ccTLD SafeSearch forced (www.google.com.au)" || bad "Google ccTLD SafeSearch"
+[[ $(ss_cname www.bing.com)      == strict.bing.com. ]]            && ok "Bing SafeSearch forced (www.bing.com -> strict.bing.com)" || bad "Bing SafeSearch"
+[[ $(ss_cname www.youtube.com)   == restrict.youtube.com. ]]      && ok "YouTube Restricted Mode forced (www.youtube.com)" || bad "YouTube restrict"
+[[ $(ss_cname duckduckgo.com)    == safe.duckduckgo.com. ]]       && ok "DuckDuckGo SafeSearch forced (duckduckgo.com)" || bad "DuckDuckGo SafeSearch"
+[[ -z $(ss_cname mail.google.com) ]]                              && ok "non-search Google services untouched (mail.google.com not rewritten)" || bad "SafeSearch over-reach" "mail.google.com was rewritten"
+
 echo "== 4. Isolation and cloud-internal protection"
 tn "testa cannot reach testb (device isolation)"       $A ping -c2 -W1 "$IPB"
 tn "testb cannot reach testa (device isolation)"       $B ping -c2 -W1 "$IPA"
@@ -267,6 +276,29 @@ bn=$(wc -l </var/lib/secbox/traffic/testbase.csv 2>/dev/null || echo 0)
 (( bn >= 90 )) && ok "byte totals kept for the baseline window, not trimmed to the 1-day log window" || bad "upload baseline retention" "csv trimmed to $bn rows"
 rm -f /var/lib/secbox/traffic/testbase.csv
 tn "upload baseline rejects a silly value"          secbox set UPLOAD_BASELINE_DAYS 9999
+
+echo "== 15d. Browser protection (SafeSearch, hijacker guard, lockdown pack)"
+t  "SafeSearch is in the self-test and passing"      sh -c "secbox selftest 2>/dev/null | grep -q 'enforced SafeSearch active'"
+t  "SafeSearch can be toggled off and back on"       sh -c "secbox set SAFESEARCH off >/dev/null && [ -z \"\$(dig +short CNAME www.google.com @127.0.0.1)\" ] && secbox set SAFESEARCH on >/dev/null && [ \"\$(dig +short CNAME www.google.com @127.0.0.1)\" = forcesafesearch.google.com. ]"
+t  "fake-store/scam DNS list is wired into every level" sh -c "grep -q 'hz fake' /usr/local/sbin/secbox && test -s /etc/unbound/secbox-blocklist.conf"
+t  "adware/PUP signatures are set to BLOCK (browser hijackers)" sh -c "grep -q '^drop .*ADWARE_PUP' /var/lib/suricata/rules/suricata.rules"
+# hijacker guard: inject three adware/PUP detections for testa and confirm the alert
+rm -f /var/lib/secbox/traffic/testa.hijack
+fe=$(mktemp); now=$(date -u '+%Y-%m-%dT%H:%M:%S.000000+0000')
+for i in 1 2 3; do printf '{"timestamp":"%s","event_type":"alert","src_ip":"%s","dest_ip":"8.8.8.8","alert":{"signature":"ET ADWARE_PUP Test Search Hijacker %d","severity":2,"action":"blocked"}}\n' "$now" "$IPA" "$i"; done >"$fe"
+SECBOX_EVE="$fe" secbox flowguard >/dev/null 2>&1 || true
+grep -q 'possible browser hijacker/adware' /var/lib/secbox/traffic/anomalies.log 2>/dev/null && ok "alert when a device trips repeated adware/PUP signatures (browser hijacker)" || bad "hijacker guard alert"
+rm -f "$fe" /var/lib/secbox/traffic/testa.hijack
+# lockdown pack generation
+secbox lockdown e2e-dev >/dev/null 2>&1
+LP=/var/lib/secbox/lockdown/pack
+t  "lockdown builds the Windows registry policy"    sh -c "grep -qa 'ForceGoogleSafeSearch' $LP/secbox-browser-lockdown.reg"
+t  "lockdown .reg uses CRLF line endings"           sh -c "grep -qP '\\r' $LP/secbox-browser-lockdown.reg"
+t  "lockdown flags the managed-only Edge policies"  sh -c "grep -qa 'ONLY on a managed Windows' $LP/secbox-browser-lockdown.reg"
+t  "lockdown ships apply/verify/undo scripts"       sh -c "test -f $LP/apply.ps1 -a -f $LP/verify.ps1 -a -f $LP/undo.reg"
+t  "lockdown Apple profile is a valid plist"        sh -c "python3 -I -c \"import plistlib; plistlib.load(open('$LP/secbox-browser-lockdown.mobileconfig','rb'))\""
+t  "lockdown README has the applicability table"    sh -c "grep -q 'WHICH POLICIES TAKE EFFECT WHERE' $LP/README.txt"
+rm -rf /var/lib/secbox/lockdown
 
 echo "== 15c. Threat intelligence (always-updating feeds)"
 t  "threatintel reports the feeds and ages"          sh -c "secbox threatintel | grep -q 'THREAT INTELLIGENCE'"
